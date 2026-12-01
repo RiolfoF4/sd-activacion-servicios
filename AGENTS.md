@@ -2,8 +2,8 @@
 
 ## What this repo is
 - **Current code is Phase 1 plus all Phase 2 increments (1–5)** of the POC spec in `docs/TP8_POC_Activacion_de_Servicios_con_Kafka.md`: `activation-api` (REST + WebSocket), `billing-service`, `provisioning-service`, `notification-service`, the `demo-ui` React app served by nginx, shared `libs/contracts`, and Docker Compose infra (Kafka, Mongo, Mailpit).
-- **Phase 2 is complete** in `docs/plan-fase-2.md` (increments 1–5 verified). Phase 3 (full idempotency, retries/DLQ, `crm-analytics`, demo scenarios 3–5) has no plan yet.
-- Later phases (crm-analytics, `libs/kafka-toolkit`, retries/DLQ, outbox) exist only in the spec. Do not create stand-ins unless asked; treat code/config as truth for what exists.
+- **Phase 2 is complete** in `docs/plan-fase-2.md` (increments 1–5 verified). **Phase 3 has a plan** in `docs/plan-fase-3.md` (increments 1–6); implementation not started.
+- Phase 3 covers `crm-analytics`, `libs/kafka-toolkit`, retries/DLQ and demo scenarios 3–5. Outbox, Schema Registry and OpenTelemetry remain later phases. Do not create stand-ins unless asked; treat code/config as truth for what exists.
 - `apps/activation-api/README.md` is stock Nest boilerplate; the root `README.md` is the entry point (setup, architecture, decisions, limitations).
 
 ## Working agreement (owner is learning the stack)

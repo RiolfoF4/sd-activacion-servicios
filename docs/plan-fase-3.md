@@ -1,0 +1,477 @@
+# Plan de Fase 3 — Robusta
+
+**Estado:** plan completo — implementación no iniciada
+**Fase:** 3
+**Línea base:** Fase 2 completa y verificada (2026-12-01); `pnpm smoke` y `pnpm ws:probe` verdes.
+**Próximo incremento:** 1 — Idempotencia en billing y provisioning.
+**Fuente de verdad:** este archivo. Cada sesión actualiza su sección, el handoff y `AGENTS.md`.
+
+## Alcance
+
+La Fase 3 cierra la brecha entre "la demo funciona" y "el flujo es robusto ante reentregas y fallos técnicos". Cubre:
+
+- **RNF-03:** cada consumidor es idempotente por `eventId` (`processed_events`, índice único, TTL 7 días).
+- **RNF-04:** reintentos con espera creciente y DLQ `<topic>.dlq`; un mensaje roto no bloquea la partición.
+- **RF-10:** `crm-analytics` consume los 4 topics de negocio, guarda `event_log` y puede reprocesar desde el inicio.
+- **Escenarios 3, 4 y 5:** servicio caído, escalado de billing y replay con un consumidor nuevo (`loyalty`).
+- **Criterios de aceptación:** reenvío sin duplicados, mensaje inválido a la DLQ sin frenar el flujo y trazabilidad por `correlationId`.
+
+**Fuera de alcance (Fase 4 o nunca):** outbox transaccional, Schema Registry, OpenTelemetry, autenticación, alta disponibilidad, rediseño de la UI y endpoint HTTP de listado/CRM. La publicación sigue siendo "guardar y publicar" después del commit: un crash entre ambos puede perder el evento resultante; el outbox lo resuelve en Fase 4.
+
+## Cómo usar este plan
+
+Cada incremento se trabaja en una sesión distinta:
+
+1. Leer `AGENTS.md`, la sección del incremento y el handoff anterior.
+2. Correr la línea base: `docker compose ps`, `pnpm smoke`, `pnpm ws:probe`.
+3. Explicar el concepto y el plan en lenguaje llano antes de tocar código.
+4. Implementar en pasos chicos, verificar el DoD y actualizar el handoff + `AGENTS.md`.
+5. El owner hace los commits; no se stagea ni se pushea.
+
+**Reglas de la fase:**
+
+- `pnpm smoke` y `pnpm ws:probe` deben quedar verdes al cerrar cada incremento.
+- No se agregan topics de negocio: las DLQ ya existen en `docker/create-topics.sh`.
+- No se cambia el contrato `ActivationSnapshot` ni la UI salvo que el incremento lo pida explícitamente.
+- Los fallos de negocio (`simulateFailure`) no son fallos técnicos y nunca van a la DLQ.
+- Las decisiones técnicas se toman en la sesión y se registran en la tabla de decisiones del incremento.
+- `AGENTS.md` es el resumen operativo del repo; este plan es el detalle de la fase. Al cerrar cada incremento, actualizar ambos.
+
+## Decisiones de fase
+
+| Decisión | Elección | Por qué |
+|---|---|---|
+| Orden | Idempotencia → reintentos/DLQ → consumidores nuevos → demos/cierre | Cada incremento deja el flujo más seguro antes de sumar consumidores. |
+| Idempotencia | `processed_events` por servicio, `eventId` único, TTL 7 días | RNF-03 y retención de topics. |
+| Reintentos/DLQ | 3 reintentos con espera 1s/2s/4s; luego DLQ por topic | RNF-04; los headers identifican el grupo que falló. La ambigüedad con "falla 3 veces" se resuelve en el incremento 3. |
+| `crm-analytics` | Consume los 4 topics de negocio, no publica, sin HTTP | RF-10; la traza se consulta por `correlationId` en `event_log`. |
+| `loyalty` | App real `apps/loyalty-service`, perfil Compose `loyalty`, grupo nuevo | Escenario 5 de la spec; no arranca en el `up` normal. |
+| DLQ en la demo | Script/probe repetible; sin opción en la UI | No contamina el contrato de negocio. |
+| Escenarios 3–5 | README + handoff del incremento 5; sin doc aparte | Menos documentación que mantener; el README ya es el punto de entrada. |
+| Aceptación | `pnpm phase3:probe` separado de `smoke` | `smoke` sigue enfocado en el flujo 1–2; la verificación de duplicados y DLQ es repetible. |
+
+## Incrementos
+
+### 1. Idempotencia en billing y provisioning
+
+**Objetivo:** que un evento reentregado no produzca un segundo efecto ni un segundo resultado. Hoy billing y provisioning se apoyan en `activationId` (upsert e índice único), pero no recuerdan qué `eventId` procesaron. En particular, un `ActivationRequested` duplicado con `simulateFailure=billing` o `simulateFailure=provisioning` vuelve a publicar el fallo.
+
+**Contexto mínimo:**
+
+- **Billing:** `apps/billing-service/src/billing/billing.service.ts`. Consume `activation.requested` y `activation.events` con el grupo `billing-svc`. En `handleActivationRequested` hace un `updateOne(... upsert)` sobre `billing_accounts` (único por `activationId`) y publica `BillingAccountCreated`; con `simulateFailure=billing` publica `BillingFailed` sin crear documento. En `handleActivationFailed` cancela la cuenta o crea un tombstone `CANCELLED`.
+- **Provisioning:** `apps/provisioning-service/src/provisioning/provisioning.service.ts`. Consume `activation.requested` con el grupo `provisioning-svc`; espera 1–3 s, hace upsert en `provisioning_orders` y publica `ProvisioningCompleted`; con `simulateFailure=provisioning` publica `ProvisioningFailed` sin documento.
+- **Contratos:** cada sobre ya trae `eventId` (`libs/contracts/src/envelope.ts`); `TOPICS` y `dlq()` están en `topics.ts`.
+- **Infra:** Mongo es un replica set de un nodo (`rs0`), así que hay transacciones disponibles. `docker/create-topics.sh` ya crea las DLQ; no hacen falta topics nuevos.
+- **Estado actual:** no existe `processed_events`. La idempotencia es parcial y el camino de fallo simulado no deja rastro antes de publicar.
+
+**Qué tiene que quedar (resultado observable):**
+
+- Cada servicio registra en su propia base los `eventId` ya procesados, con `eventId` único y TTL de 7 días (`processed_events`).
+- Un evento con un `eventId` ya registrado se descarta antes de repetir el trabajo: se loguea y se confirma el offset, sin ejecutar el efecto ni publicar un resultado.
+- El registro de idempotencia y el efecto en Mongo quedan consistentes: si el efecto falla, el evento no queda marcado como procesado.
+- El registro también se escribe en los caminos de fallo simulado, donde no hay documento de negocio.
+- Un duplicado de `ActivationRequested` con `simulateFailure=billing` no publica un segundo `BillingFailed`; idem provisioning con `ProvisioningFailed`.
+- Un duplicado de `ActivationFailed` en billing no publica un segundo `BillingAccountCancelled` ni vuelve a tocar la cuenta.
+- Un duplicado exitoso no crea una segunda cuenta/orden ni publica un segundo resultado.
+- Los upserts por `activationId` se mantienen como segunda defensa.
+- No se agrega idempotencia al POST HTTP ni a los productores: es solo de consumidores.
+
+**Fuera de alcance:**
+
+- Reintentos y DLQ (incremento 3). Acá no cambia qué pasa cuando el handler lanza una excepción; solo se evita repetir un evento ya procesado.
+- La idempotencia del agregador `activation-api` (incremento 2).
+- Cambios en `libs/contracts`, topics, UI o `activation-api`.
+- Outbox transaccional (Fase 4).
+
+**Decisiones para tomar y registrar en la sesión:**
+
+- ¿La lógica común nace como `libs/kafka-toolkit` o se implementa en cada servicio y se extrae después?
+- ¿Cómo se garantiza la consistencia entre el registro y el efecto de Mongo?
+- ¿Dónde y cómo se escribe el registro en los caminos de fallo simulado, que no tienen documento de negocio?
+- ¿Cómo se detecta y descarta un duplicado, y qué se loguea (eventId, grupo, topic, offset)?
+- ¿Cómo se prueba el duplicado de forma repetible: script, Kafka UI o prueba de integración?
+- ¿Se conservan los upserts por `activationId` tal cual?
+- ¿Se agregan tests unitarios de la lógica de idempotencia? (Recomendado si nace la librería.)
+
+**Verificación / DoD:**
+
+- Reenviar el mismo `ActivationRequested` (mismo `eventId`) con `simulateFailure=billing` deja un solo `BillingFailed` en `billing.events`.
+- Reenviar el mismo `ActivationRequested` con `simulateFailure=provisioning` deja un solo `ProvisioningFailed`.
+- Reenviar el mismo `ActivationRequested` sin fallo no crea una segunda cuenta/orden ni publica un segundo `BillingAccountCreated`/`ProvisioningCompleted`.
+- Reenviar el mismo `ActivationFailed` deja un solo `BillingAccountCancelled` y la cuenta `CANCELLED` una sola vez.
+- `billing.processed_events` y `provisioning.processed_events` tienen un documento por `eventId` procesado; el duplicado aparece en el log como descartado.
+- `pnpm smoke` y `pnpm ws:probe` siguen verdes.
+- Build y lint de ambos servicios pasan.
+
+**Conceptos para aprender:**
+
+- Entrega at-least-once y por qué el consumidor debe ser idempotente.
+- `eventId` vs `activationId`: el primero identifica el mensaje; el segundo, el agregado.
+- Índice único, TTL, consistencia entre registro y efecto, y por qué no es lo mismo que outbox.
+- Diferencia entre un fallo de negocio (`simulateFailure`) y un fallo técnico.
+
+**Handoff para el incremento 2:**
+
+- Qué quedó implementado, dónde vive la lógica común y cómo se prueba un duplicado.
+- Qué limitaciones quedan (por ejemplo, publicación después del commit sin outbox).
+- Estado de `pnpm smoke`/`ws:probe` y colecciones nuevas.
+- Qué espera el agregador de este incremento.
+
+### 2. Idempotencia en activation-api
+
+**Objetivo:** que un resultado de billing o provisioning reentregado no duplique el historial ni cambie el estado de una activación. El agregador ya tiene guardas de estado, pero una reentrega de `BillingAccountCreated`, `ProvisioningCompleted`, `BillingFailed`, `ProvisioningFailed` o `BillingAccountCancelled` puede agregar una entrada repetida al historial.
+
+**Contexto mínimo:**
+
+- `apps/activation-api/src/activations/activations.consumer.ts` consume `billing.events` y `provisioning.events` con el grupo `activation-api`.
+- `activations.service.ts`: `handleBillingResult` / `handleProvisioningResult`; `registerStepResult` (status `IN_PROGRESS`), `recordLateStepResult` (saga ya cerrada) y `recordHistoryOnly` (`BillingAccountCancelled` o duplicados).
+- `activations.schema.ts`: colección `activations`, `_id = activationId`, historial `{ eventType, at }`. No existe `processed_events` en `activation_api`.
+- `ActivationsPublisher` emite `activation.updated` después de cada cambio persistido; una reentrega sin cambio persistido no debe emitir un snapshot extra.
+- La Fase 2 dejó documentado que una reentrega puede duplicar una entrada del historial.
+
+**Qué tiene que quedar (resultado observable):**
+
+- `activation_api.processed_events` registra cada `eventId` procesado, con índice único y TTL de 7 días.
+- Un resultado duplicado se descarta antes de tocar el documento: no agrega historial, no cambia `status`, no emite snapshot; se loguea y se confirma el offset.
+- `BillingAccountCancelled` se registra una sola vez en el historial.
+- Los resultados tardíos (saga ya `ACTIVE`/`FAILED`) siguen guardando el paso si falta, sin reabrir la saga; un duplicado de ese mismo resultado no agrega una segunda entrada.
+- Un evento de una activación inexistente se loguea y se descarta; la sesión decide si queda marcado como procesado para no reintentarlo.
+- El contrato `ActivationSnapshot` y el canal WebSocket no cambian.
+- Las guardas de estado actuales se mantienen como segunda defensa.
+
+**Fuera de alcance:**
+
+- Reintentos y DLQ (incremento 3).
+- Cambios en la UI o en el contrato del snapshot.
+- Outbox.
+- Idempotencia del POST HTTP.
+
+**Decisiones para tomar y registrar en la sesión:**
+
+- ¿Se reutiliza la lógica común del incremento 1 o se implementa aparte?
+- ¿Cómo se garantiza la consistencia entre el historial/estado y el registro de idempotencia?
+- ¿Un evento de una activación inexistente se marca como procesado o se deja para un reintento?
+- ¿Cómo se verifica que un duplicado no emite snapshot? (logs del publisher, `pnpm ws:probe`, una prueba dirigida).
+- ¿Cómo se prueba la reentrega de cada tipo de resultado?
+- ¿Se conservan las guardas de estado tal cual?
+
+**Verificación / DoD:**
+
+- Reenviar el mismo `BillingAccountCreated` y el mismo `ProvisioningCompleted` (mismo `eventId`) deja una sola entrada de cada uno en el historial y no cambia el `status`.
+- Reenviar `BillingFailed` o `ProvisioningFailed` no agrega historial ni vuelve a disparar `ActivationFailed`.
+- Reenviar `BillingAccountCancelled` deja una sola entrada y no cambia el `status`.
+- Un resultado tardío se guarda una sola vez en `steps` y una sola vez en el historial; la saga sigue cerrada.
+- `activation_api.processed_events` tiene un documento por evento; el duplicado se ve como descartado en el log.
+- `pnpm smoke` y `pnpm ws:probe` siguen verdes.
+- Build y lint de `activation-api` pasan.
+
+**Conceptos para aprender:**
+
+- Idempotencia en un agregador de saga.
+- Diferencia entre "evento repetido" y "resultado tardío".
+- Historial como efecto de negocio y por qué no debe crecer con reentregas.
+- Guardas de estado vs registro de eventos procesados.
+
+**Handoff para el incremento 3:**
+
+- Qué colección y qué criterio de idempotencia usa el agregador.
+- Cómo se prueba una reentrega y qué se observa en el WebSocket.
+- Limitaciones que quedan para reintentos/DLQ.
+
+### 3. Reintentos con backoff y DLQ
+
+**Objetivo:** que un fallo técnico no pierda el mensaje ni bloquee la partición. Cada consumidor reintenta, y si sigue fallando publica el mensaje original en `<topic>.dlq` con el error en los headers y continúa. Los fallos de negocio (`simulateFailure`) no son fallos técnicos y nunca van a la DLQ.
+
+**Contexto mínimo:**
+
+- Consumidores actuales: `activation-api` (`billing.events`, `provisioning.events`), `billing` (`activation.requested`, `activation.events`), `provisioning` (`activation.requested`) y `notification` (`activation.events`).
+- Los cuatro usan el transporte Kafka de Nest (`@EventPattern`, `connectMicroservice` en `main.ts`, `subscribe.fromBeginning`, `postfixId: ''`). El commit de offsets lo maneja el transporte; la sesión debe verificar cómo se comporta un throw y evitar reintentos duplicados.
+- `docker/create-topics.sh` ya crea `<topic>.dlq` para los cuatro topics. Auto-create está deshabilitado.
+- `processed_events` existe desde los incrementos 1 y 2. La notificación todavía inserta el documento antes de enviar y, si SMTP falla, lo deja `FAILED` sin reintento.
+- `kafkajs` ya es dependencia directa de las apps consumidoras; el root no lo tiene. La sesión decide cómo publicar a la DLQ.
+- La spec dice "reintenta 3 veces" (§09) y "falla 3 veces" (RNF-04). El plan adopta 3 reintentos con espera 1s/2s/4s (4 intentos) y la sesión lo registra; si se prefiere 3 intentos totales, se ajusta y se anota.
+
+**Qué tiene que quedar (resultado observable):**
+
+- Un fallo técnico se reintenta hasta 3 veces con espera creciente (1s, 2s, 4s).
+- Si el último intento falla, el mensaje original se publica en `<topic>.dlq` con headers que permitan ubicarlo: motivo, topic de origen, partición, offset y grupo consumidor.
+- Después de la DLQ, el consumidor continúa con el siguiente mensaje; la partición no queda bloqueada.
+- Un mensaje que va a la DLQ no queda marcado como procesado, para permitir un reproceso manual; la sesión define cómo evitar un loop si se vuelve a publicar.
+- Los fallos de negocio (`simulateFailure=billing`/`provisioning`) siguen publicando `BillingFailed`/`ProvisioningFailed` y no generan entradas en la DLQ.
+- La notificación reintenta el envío SMTP: si SMTP se recupera dentro de los reintentos, el email se envía y queda `SENT`; si no, el evento va a `activation.events.dlq` y la notificación queda en un estado consistente (`FAILED` o el que defina la sesión).
+- Si la publicación a la DLQ falla, el mensaje no se pierde: no se confirma el offset o se reintenta la publicación; la sesión elige el mecanismo.
+- La lógica es uniforme en todos los consumidores; no queda ninguno sin reintentos/DLQ.
+
+**Fuera de alcance:**
+
+- Outbox transaccional.
+- Reproceso automático desde la DLQ (es manual).
+- Nuevos topics de negocio.
+- Cambios en la UI.
+
+**Decisiones para tomar y registrar en la sesión:**
+
+- ¿Cómo se integra el reintento con el commit de offsets de Nest/KafkaJS?
+- ¿Cómo se inyecta un fallo técnico reproducible para la verificación?
+- ¿La lógica común vive en `libs/kafka-toolkit` o en otro lugar?
+- ¿Qué forma tiene el mensaje de DLQ y qué headers lleva?
+- ¿Un mensaje que va a la DLQ se marca en `processed_events`? (Recomendado: no.)
+- ¿Cómo interactúa el claim de `notification` con los reintentos y con un reproceso?
+- ¿Qué pasa si falla la publicación a la DLQ?
+- ¿3 reintentos (4 intentos) o 3 intentos totales?
+
+**Verificación / DoD:**
+
+- Inyectar un fallo técnico reproducible en un consumidor con efecto en Mongo: el log muestra los 3 reintentos con esperas ~1s/2s/4s, el mensaje original aparece en `<topic>.dlq` con los headers y un mensaje válido publicado después se procesa normalmente.
+- Repetir la prueba en `notification` con SMTP caído: se ven los reintentos; si Mailpit vuelve antes del último intento, el email se envía; si no, el evento termina en `activation.events.dlq`.
+- `simulateFailure=billing` y `simulateFailure=provisioning` siguen terminando `FAILED` con compensación y sin entradas en la DLQ.
+- Un evento ya procesado sigue sin duplicar efectos (idempotencia de los incrementos 1–2).
+- La DLQ se ve en Kafka UI; `pnpm smoke` y `pnpm ws:probe` siguen verdes.
+- Build y lint de las apps tocadas pasan.
+
+**Conceptos para aprender:**
+
+- Reintentos, backoff y diferencias entre fallo transitorio y permanente.
+- DLQ, mensaje envenenado y bloqueo de partición.
+- Commit de offsets y relación con el reintento.
+- Cómo se combinan idempotencia y reintentos.
+
+**Handoff para el incremento 4:**
+
+- Dónde vive la lógica de reintentos/DLQ y cómo se usa.
+- Cómo se inyecta y se verifica un fallo técnico.
+- Qué mensajes son seguros de reprocesar y cuáles requieren intervención.
+- Estado de la notificación y de las DLQ.
+
+### 4. crm-analytics
+
+**Objetivo:** sumar un consumidor nuevo que registre todos los eventos sin tocar a los demás y que pueda reprocesar el historial desde el inicio. Es la demostración de RF-10 y de la trazabilidad por `correlationId`.
+
+**Contexto mínimo:**
+
+- No existe `apps/crm-analytics-service`. La spec lo describe como un consumidor de todos los topics que no publica nada.
+- Topics de negocio: `activation.requested`, `billing.events`, `provisioning.events`, `activation.events`, todos con 3 particiones y retención de 7 días.
+- Cada servicio tiene su propia base y su propio grupo. `crm-analytics` debe tener su base (`crm_analytics`) y su grupo, y no leer bases ajenas.
+- El root `Dockerfile` construye cualquier app con `--build-arg APP=<dir>`; hay que sumar el manifiesto nuevo para que `pnpm install --frozen-lockfile` lo vea.
+- La app no expone HTTP: se observa por Mongo, logs y Kafka UI.
+- Reutiliza el patrón de idempotencia/reintentos/DLQ de los incrementos 1–3.
+
+**Qué tiene que quedar (resultado observable):**
+
+- `apps/crm-analytics-service` consume los 4 topics de negocio con un grupo propio y `fromBeginning: true`.
+- Guarda cada evento una sola vez en `event_log`, con `eventId` único, índice por `correlationId` y datos para ubicarlo: `eventType`, `customerId`, `source`, `occurredAt`, `receivedAt`, topic, partición y offset.
+- Un evento duplicado o un replay no duplica entradas en `event_log`.
+- No publica nada y no modifica el flujo existente.
+- Usa el mismo comportamiento de reintentos/DLQ: un evento que falla técnicamente va a `<topic>.dlq` y no bloquea la partición.
+- El grupo aparece en Kafka UI y se puede ver su lag.
+- No consume las DLQ; son para inspección manual.
+- No hay HTTP ni UI.
+
+**Fuera de alcance:**
+
+- Endpoint HTTP o pantalla para consultar CRM.
+- Publicar eventos.
+- Consumir las DLQ.
+- Agregaciones analíticas, métricas o dashboards.
+- Cambios en los servicios existentes.
+
+**Decisiones para tomar y registrar en la sesión:**
+
+- Nombre exacto de la base, la colección y el grupo.
+- ¿Alcanza con el índice único de `event_log` o también se usa `processed_events`? (Recomendado: `event_log` único, documentado.)
+- ¿Cómo se ordena una traza entre topics, si Kafka no garantiza orden entre ellos? (Recomendado: ordenar por `occurredAt`/`receivedAt` y documentarlo.)
+- ¿Se registran también las DLQ? (Recomendado: no.)
+- ¿Cómo se hace el replay: grupo nuevo o reset de offsets?
+- ¿Qué se loguea por evento para que la demo sea legible?
+
+**Verificación / DoD:**
+
+- Una activación feliz y una fallida dejan en `event_log` todos sus eventos, exactamente una vez, con el mismo `correlationId`.
+- Una consulta por `correlationId` reconstruye la traza completa (con el orden documentado).
+- Repetir el consumo (reset de offsets o grupo nuevo) no duplica entradas.
+- `crm-analytics` no publica: el flujo, `pnpm smoke` y `pnpm ws:probe` no cambian.
+- `docker compose up -d --build` lo levanta con el resto; Kafka UI muestra su grupo.
+- Build y lint de la app nueva pasan.
+
+**Conceptos para aprender:**
+
+- Fan-out y consumer groups independientes.
+- `fromBeginning`, replay y diferencia entre "leer todo" y "reprocesar sin duplicar".
+- Log de eventos y trazabilidad por `correlationId`.
+- Orden por partición vs orden entre topics.
+
+**Handoff para el incremento 5:**
+
+- Base, colección y grupo de CRM.
+- Cómo se consulta una traza y cómo se hace el replay.
+- Limitaciones de orden y de consumo de DLQ.
+
+### 5. loyalty-service y escenarios 3–5
+
+**Objetivo:** demostrar las propiedades operativas de Kafka con un consumidor nuevo y tres escenarios: servicio caído (lag), escalado de billing (particiones y consumer group) y replay del historial (grupo nuevo desde el inicio).
+
+**Contexto mínimo:**
+
+- No existe `apps/loyalty-service`. La spec lo usa solo en el escenario 5, con `docker compose --profile loyalty up -d loyalty-service`.
+- `activation.events` contiene `ActivationCompleted` y `ActivationFailed`; la demo busca un efecto simple y observable por activación completada.
+- `crm-analytics` ya demostró que se puede sumar un consumidor; loyalty agrega el perfil de Compose y el replay desde el inicio.
+- `docker compose down` borra el estado de Kafka y Mongo; es la forma de resetear la demo.
+- El README es el lugar donde quedan los comandos y los resultados esperados de los escenarios 3–5 (no hay doc operativo aparte).
+
+**Qué tiene que quedar (resultado observable):**
+
+- `apps/loyalty-service` es una app mínima con su propio grupo, su propia base (`loyalty`) y `fromBeginning: true`; consume `activation.events` y otorga puntos por cada `ActivationCompleted`.
+- No publica, no expone HTTP y no arranca con el `docker compose up` normal: solo con el perfil `loyalty`.
+- Es idempotente: una activación completada otorga puntos una sola vez, incluso si el evento se reentrega.
+- Usa el patrón de reintentos/DLQ de los incrementos anteriores.
+- **Escenario 3:** con notification detenido, se crean 3 activaciones; Kafka UI muestra el lag de `notification-svc`; al levantar notification, llegan los 3 emails sin duplicados.
+- **Escenario 4:** con billing escalado a 2 instancias, se crean 3 activaciones con 3 `customerId` distintos; Kafka UI muestra las 3 particiones repartidas y todas terminan exactamente una vez; después se vuelve a 1 instancia.
+- **Escenario 5:** con historial ya generado y loyalty sin estado previo, al levantar el perfil procesa todo el historial de `activation.events` desde el inicio y otorga los puntos; los demás servicios no se enteran.
+- El README documenta los comandos, lo que se debe observar y cómo limpiar/resetear entre corridas.
+
+**Fuera de alcance:**
+
+- UI o HTTP para loyalty.
+- Nuevos topics de negocio.
+- Cambiar los escenarios 1–2.
+- Un documento de demo separado.
+- Automatizar los escenarios 3–5 (son operativos; el README los guía).
+
+**Decisiones para tomar y registrar en la sesión:**
+
+- ¿Qué topic consume loyalty y qué significa "puntos" en la demo? (Recomendado: `activation.events` / `ActivationCompleted`, un contador simple por cliente y activación.)
+- ¿Base, colección y grupo?
+- ¿La idempotencia se apoya en `processed_events` o en un índice único por activación/cliente?
+- ¿Cómo se demuestra el replay de forma limpia: base/grupo nuevo o reset de offsets?
+- ¿Cómo se muestra el resultado: Mongo, logs o Kafka UI?
+- ¿Qué comandos exactos van al README para los escenarios 3, 4 y 5, y cómo se limpia?
+- ¿Loyalty queda fuera de `pnpm smoke`? (Recomendado: sí, es un perfil de demo.)
+
+**Verificación / DoD:**
+
+- `docker compose up -d` no levanta loyalty; `docker compose --profile loyalty up -d loyalty-service` sí.
+- Escenario 3: el lag se ve en Kafka UI y los 3 emails llegan al levantar notification, exactamente una vez.
+- Escenario 4: Kafka UI muestra 2 consumidores de billing con las 3 particiones repartidas; las 3 activaciones terminan bien y no hay cuentas duplicadas; se puede volver a 1 instancia.
+- Escenario 5: loyalty procesa el historial desde el inicio, otorga una vez por activación completada y no afecta a los demás servicios.
+- Los comandos y resultados esperados de los 3 escenarios están en el README.
+- `pnpm smoke` y `pnpm ws:probe` siguen verdes.
+- Build y lint de la app nueva pasan.
+
+**Conceptos para aprender:**
+
+- Consumer lag y `consumer group`.
+- Particiones, rebalanceo y escalado horizontal.
+- `auto.offset.reset=earliest` / `fromBeginning` y replay del log.
+- Perfiles de Compose y por qué un consumidor de demo no arranca por defecto.
+
+**Handoff para el incremento 6:**
+
+- Topic, base y efecto de loyalty.
+- Cómo se resetea para repetir el replay.
+- Comandos de los escenarios 3–5 y resultados observados.
+- Limitaciones que quedan para el cierre.
+
+### 6. Cierre de Fase 3
+
+**Objetivo:** que la fase sea demostrable y repetible desde cero, y que el repo lo refleje. La aceptación de Fase 3 no puede depender de pasos manuales no documentados.
+
+**Contexto mínimo:**
+
+- Todos los incrementos anteriores implementados y verificados.
+- `pnpm smoke` cubre los escenarios 1–2 y sigue siendo la aceptación base.
+- La Fase 3 agrega duplicados y DLQ, que no están en `smoke`; el plan los separa en `pnpm phase3:probe`.
+- README y AGENTS.md deben quedar en el estado final; las sesiones anteriores actualizaron lo suyo, pero el cierre agrega el probe, los escenarios y el estado completo de la fase.
+- Los escenarios 3–5 se documentan en el README (decisión de fase).
+- `docker compose down` + `docker compose up -d --build` es el arranque limpio.
+
+**Qué tiene que quedar (resultado observable):**
+
+- `pnpm phase3:probe` verifica de forma repetible: un evento reentregado no duplica cuenta/orden/email/historial y un mensaje técnicamente fallido termina en la DLQ sin bloquear el flujo.
+- El probe no requiere pasos manuales y falla con un mensaje claro si algo no se cumple.
+- `pnpm smoke` y `pnpm ws:probe` siguen verdes.
+- README: estado Fase 3, arquitectura con `crm-analytics` y loyalty, consumers por topic, comandos de los escenarios 3–5, límites (outbox, email at-least-once, una sola instancia de `activation-api`, reproceso manual de DLQ).
+- AGENTS.md: estado del repo (Fase 1 + 2 + 3), comandos nuevos, gotchas (`processed_events`, reintentos/DLQ, perfil loyalty, probe), limitaciones y próximo paso (Fase 4 opcional).
+- El plan queda con estado "completa" y el handoff final.
+- Un stack limpio ejecuta los 5 escenarios en menos de 15 minutos.
+- El owner puede explicar el flujo sin leer el código. *(Tarea humana.)*
+
+**Fuera de alcance:**
+
+- Outbox, Schema Registry, OpenTelemetry, autenticación.
+- Cambios de UI no pedidos.
+- Reproceso automático de DLQ.
+- Agregar escenarios nuevos fuera de 1–5.
+
+**Decisiones para tomar y registrar en la sesión:**
+
+- ¿Cómo inyecta y consume el probe los eventos duplicados y el mensaje fallido? (KafkaJS, HTTP, Mongo, Kafka UI no interactivo).
+- ¿Qué asserts exactos hacen falta para duplicados y DLQ?
+- ¿El probe requiere un stack limpio o funciona sobre uno ya usado?
+- ¿Cuánto detalle va en README y cuánto en AGENTS.md para no duplicar?
+- ¿Se agrega algún comando de reset o de ayuda a la demo?
+
+**Verificación / DoD:**
+
+- `pnpm phase3:probe` verde en un stack limpio y en uno ya usado.
+- `docker compose down` + `docker compose up -d --build`: kafka/mongo/mailpit healthy, init jobs exited (0), las apps corriendo, `demo-ui` healthy y `crm-analytics` presente; loyalty solo con perfil.
+- Escenarios 1–5 ejecutados y observados; 3–5 documentados en el README; duración total <15 min.
+- `pnpm smoke` y `pnpm ws:probe` verdes.
+- README, AGENTS.md y este plan reflejan la Fase 3; no queda texto que diga "Fase 3 sin plan" ni "sin reintentos/DLQ".
+- Build y lint de las apps tocadas pasan.
+
+**Conceptos para aprender:**
+
+- Prueba de aceptación vs prueba unitaria.
+- Verificación repetible de idempotencia y DLQ.
+- Documentación como parte del DoD.
+- Arranque limpio y diferencia entre "funciona en mi stack" y "funciona desde cero".
+
+**Handoff final:**
+
+- Estado final del repo y comandos de aceptación.
+- Limitaciones conocidas y candidatos de Fase 4.
+- Qué se puede mostrar en la demo y qué no.
+
+## Definición de Terminado de la fase
+
+- [ ] Cada consumidor tiene `processed_events`; reenviar un evento procesado no duplica cuentas, órdenes, historial ni emails.
+- [ ] Un fallo técnico se reintenta 3 veces (1s/2s/4s), termina en `<topic>.dlq` con el error en headers y no bloquea la partición.
+- [ ] `crm-analytics` guarda cada evento una sola vez y puede reprocesar el historial desde el inicio.
+- [ ] `loyalty` arranca con perfil propio, lee desde el inicio y no afecta a los demás consumidores.
+- [ ] Los escenarios 3, 4 y 5 se ejecutan y se observan en Kafka UI/Mongo.
+- [ ] La traza de una activación se reconstruye por `correlationId`.
+- [ ] `docker compose up -d --build` levanta todo (loyalty solo con perfil) y `pnpm smoke`/`pnpm ws:probe` están verdes.
+- [ ] `pnpm phase3:probe` está verde y cubre duplicados + DLQ.
+- [ ] `README.md` y `AGENTS.md` reflejan la Fase 3; este plan queda cerrado.
+- [ ] El owner puede explicar el flujo sin leer el código. *(Tarea humana.)*
+
+## Riesgos y límites conocidos
+
+- **Falta de outbox:** un crash entre el efecto en Mongo y la publicación puede perder el evento resultante. Fase 4.
+- **Email at-least-once:** un crash después de enviar y antes de marcar `SENT` puede duplicar un email; el reenvío de un evento ya procesado no.
+- **DLQ compartida:** varios grupos consumen el mismo topic; los headers deben decir qué grupo falló. El reproceso es manual.
+- **Replay de loyalty:** depende de un grupo/base sin estado previo; si ya corrió, hay que resetear offsets o usar un grupo nuevo.
+- **Escenario 4:** para ver particiones repartidas hacen falta 3 `customerId` distintos.
+- **Mensaje inválido:** un JSON malformado puede fallar antes del handler; la prueba de DLQ debe usar un fallo técnico reproducible.
+- **Sin UI para CRM/loyalty/DLQ:** la observación es Mongo, logs y Kafka UI.
+- **Una sola instancia de activation-api:** el WebSocket sigue sin adapter; el escalado del escenario 4 es solo de billing.
+- **Sin tests unitarios:** si la lógica común nace como librería, conviene agregarlos; si no, la verificación queda en `smoke`, `phase3:probe` y pruebas manuales.
+- **Publicación sin outbox:** la idempotencia evita duplicados, no pérdidas por crash entre commit y publish.
+
+## Handoff
+
+- **Estado del repo:** Fase 1 + Fase 2 completas y verificadas; este plan crea la Fase 3 pero no se implementó nada todavía.
+- **Línea base:** `docker compose up -d --build`, `pnpm smoke`, `pnpm ws:probe` verdes; UI en <http://localhost:5173>, Kafka UI en <http://localhost:8080>, Mailpit en <http://localhost:8025>.
+- **Limitaciones de Fase 2 que Fase 3 ataca:** sin `processed_events`, sin reintentos ni DLQ; una reentrega puede duplicar una entrada del historial; la notificación queda `FAILED` sin reintento si falla SMTP; no existe `crm-analytics`; los escenarios 3–5 no están armados.
+- **Cómo probar el duplicado:** rePublicar el mismo sobre con el mismo `eventId` (script o Kafka UI) y comparar efectos en Mongo/topics. El mecanismo definitivo se decide en el incremento 1.
+- **Cómo probar la DLQ:** inyectar un fallo técnico reproducible en un consumidor y observar los reintentos y `<topic>.dlq`. El mecanismo definitivo se decide en el incremento 3.
+- **Próximo paso:** incremento 1 — Idempotencia en billing y provisioning. `AGENTS.md` ya referencia este plan; al cerrar el incremento, sumar allí lo aprendido.
+- **Mantenimiento del plan:** cada sesión actualiza la sección de su incremento con lo implementado, las decisiones tomadas y el DoD verificado; luego actualiza este handoff y `AGENTS.md`.
+
+## Referencias
+
+- `AGENTS.md`
+- `README.md`
+- `docs/TP8_POC_Activacion_de_Servicios_con_Kafka.md`
+- `docs/plan-fase-2.md`
+- `docs/diagrams/incremento-3-websocket.md`
