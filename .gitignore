@@ -23,3 +23,6 @@ lerna-debug.log*
 # temp directory
 .temp
 .tmp
+
+# OpenChamber files
+.openchamber/
