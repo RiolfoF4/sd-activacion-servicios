@@ -1,9 +1,9 @@
 # Phase 2 Plan — Visible
 
-**Status:** in progress — increment 4 verified (2026-11-26)
+**Status:** complete — increment 5 verified (2026-12-01)
 **Current phase:** 2
-**Next increment:** 5 — Packaging, smoke, and documentation
-**Baseline:** Phase 1 verified; increments 1, 2, 3 and 4 verified.
+**Next increment:** none — Phase 2 closed; Phase 3 is a separate plan
+**Baseline:** Phase 1 verified; increments 1, 2, 3, 4 and 5 verified.
 
 ## Scope
 
@@ -24,7 +24,7 @@ Out of scope for this phase:
 
 No new Kafka topics are needed. `activation.requested`, `billing.events`, `provisioning.events`, `activation.events`, and their DLQs already exist.
 
-> **Deviation from the spec:** the POC specifies Mailhog. We use Mailpit instead because Mailhog is unmaintained. Mailpit is a drop-in for this use case (SMTP `1025`, web UI `8025`), has a maintained multi-arch image, and exposes a stable API (`/api/v1/messages`). The deviation will be documented in the root README, which is created in increment 5.
+> **Deviation from the spec:** the POC specifies Mailhog. We use Mailpit instead because Mailhog is unmaintained. Mailpit is a drop-in for this use case (SMTP `1025`, web UI `8025`), has a maintained multi-arch image, and exposes a stable API (`/api/v1/messages`). The deviation is documented in the root README.
 
 ## Working agreement
 
@@ -50,6 +50,10 @@ No new Kafka topics are needed. `activation.requested`, `billing.events`, `provi
 | Simulated inbox | Mailpit instead of Mailhog | Mailhog is unmaintained; Mailpit keeps the same ports and SMTP behavior, and its API is used by the smoke test. |
 | Error email content | Add `planId` to `ActivationFailedPayload` | The failure email is as informative as the welcome one; a one-field contract addition. |
 | Phase 2 idempotency | Unique indexes and `upsert` only | Full redelivery guarantees belong to Phase 3. |
+| UI packaging | Dedicated `apps/demo-ui/Dockerfile` (Vite build → nginx) | The root Dockerfile ends in a Node runtime; the UI ends in nginx. Separate files keep both lifecycles readable. |
+| UI static serving | `nginx:1.30.8-alpine`, listens on `80`; Compose publishes `5173:80` | The browser origin stays `localhost:5173`, so the CORS allowlist does not change. |
+| UI API URL | `VITE_API_URL` build arg (default `http://localhost:3000`) | Vite bakes env at build time; runtime injection would need an entrypoint and a templated `config.js`. Changing it requires a rebuild, documented in the README. |
+| Smoke scope | One `pnpm smoke`: UI bundle check + both scenarios + Mailpit; compensation required; no Mongo access | The acceptance test stays one command. `BillingAccountCancelled` is deterministic because provisioning waits 1–3 s while billing creates the account immediately. Mongo checks stay manual to avoid coupling the script to the Docker CLI. |
 
 ## Increments
 
@@ -171,7 +175,7 @@ No new Kafka topics are needed. `activation.requested`, `billing.events`, `provi
 
 **Late-result verification (2026-11-30):** a new `simulateFailure=billing` activation showed provisioning "SIN RESULTADO" right after `ActivationFailed` and, ~3 s later, `OK` at the time `ProvisioningCompleted` arrived, with the activation still `FAILED`. Mongo ended with `steps.billing: FAILED` and `steps.provisioning: OK`; the log line was `Resultado tardío de provisioning registrado sin cambiar el status: OK`. `pnpm smoke` and `pnpm ws:probe` stayed green (the probe's failure scenario is `provisioning`, so this path is covered by the manual run).
 
-### 5. Packaging, smoke, and documentation
+### 5. Packaging, smoke, and documentation — done
 
 **Objective:** the whole stack starts with one command and the demo is repeatable.
 
@@ -180,37 +184,56 @@ No new Kafka topics are needed. `activation.requested`, `billing.events`, `provi
 - Add a multi-stage Dockerfile for the UI (pnpm build → nginx) and the Compose service on `5173`.
 - Set `VITE_API_URL` at build time.
 - Extend the smoke test with both Phase 2 scenarios, including Mailpit API checks.
-- Add `docs/runbook.md` and `docs/demo-script.md`.
+- Add `docs/runbook.md` and `docs/demo-script.md`. *(Dropped before closing: the README covers setup and limits, and separate operational docs would not be maintained.)*
 - Create the root `README.md` (it does not exist yet): setup, architecture, demo flow, and the Mailpit deviation from the spec.
 
 **Verification:** `docker compose down -v && docker compose up -d --build`, then smoke and a timed two-scenario demo.
 
 **Concepts to learn:** production builds, static serving, build-time env vars, healthchecks, end-to-end tests.
 
+**Implemented (2026-12-01):**
+
+- `apps/demo-ui/Dockerfile`: build stage `node:24.21.0-bookworm-slim` + pnpm (same pinned versions as the root Dockerfile) that copies every workspace manifest so `pnpm install --frozen-lockfile` is valid, builds `@poc/contracts` and then `@poc/demo-ui` (`tsc --noEmit` + `vite build`), and a runtime stage `nginx:1.30.8-alpine`. The build context is the repo root; only `dist/` reaches the runtime image.
+- `apps/demo-ui/nginx.conf`: listens on `80`, SPA fallback (`try_files $uri $uri/ /index.html`), `/assets/` with a one-year immutable cache and `index.html` with `no-cache`.
+- `docker-compose.yml`: `demo-ui` service with `5173:80`, `build.args.VITE_API_URL` (`${VITE_API_URL:-http://localhost:3000}`), `depends_on: activation-api` and a `wget` healthcheck. The UI does not use `container_name`/`init`, consistent with the other app services.
+- `scripts/smoke-test.mjs` rewritten: it now checks API, Mailpit and the UI bundle, then runs scenario 1 and scenario 2 with unique recipients (`c-smoke-happy-<ts>`, `c-smoke-failure-<ts>`). It requires exactly one email per recipient (with a short duplicate window), requires `BillingAccountCancelled` as the last event, and asserts the email subject/body. `SMOKE_SKIP_UI=1` skips the UI check; `UI_URL` and `MAILPIT_URL` are overridable.
+- Root `README.md`: quickstart, ports, verification, architecture, local development, configuration, decisions and limits. It is the only entry point; the runbook and demo script written first were removed as unmaintainable extras.
+- `AGENTS.md` updated: repo state, commands, Compose UI, smoke coverage and gotchas (build-time env, nginx image, port `5173` shared with Vite dev).
+
+**Verification (2026-12-01):**
+
+- `docker compose down` then `docker compose up -d --build` built the five images and started everything: `kafka`, `mongo` and `mailpit` healthy, `kafka-init`/`mongo-init` exited (0), apps running, `demo-ui` healthy.
+- `pnpm smoke` green three times (twice on the running stack, once on the clean stack): scenario 1 `ACTIVE` with 4 events and the welcome email; scenario 2 `FAILED` with 5 events ending in `BillingAccountCancelled` and the error email. `pnpm ws:probe` green with `cancellationObserved: true`.
+- UI served by nginx: `GET /` returns the built bundle (`/assets/index-*.js`), `/assets/` is `immutable`, an unknown path returns the SPA fallback, and the bundle contains the baked `localhost:3000`. A browser run created an activation from the built UI and received `PENDING` → `IN_PROGRESS` → `ACTIVE` over the WebSocket.
+- Mongo (`billing.billing_accounts`) showed the failed activations as `CANCELLED` with `cancellationReason: activation failed in provisioning: simulateFailure=provisioning`; Mailpit's API returned the four expected messages for the smoke/probe recipients.
+- Docs trimmed on 2026-12-01 after owner review: `docs/runbook.md` and `docs/demo-script.md` were deleted and the README condensed (the setup, limits and commands live in one place).
+
 ## Definition of Done
 
-- [ ] `docker compose up -d --build` starts the whole stack from scratch.
+- [x] `docker compose up -d --build` starts the whole stack from scratch.
 - [x] Scenario 1: timeline shows `ActivationRequested`, `BillingAccountCreated`, `ProvisioningCompleted`, `ActivationCompleted`; status `ACTIVE`; welcome email in Mailpit.
 - [x] Scenario 2: timeline shows `ProvisioningFailed`, `ActivationFailed`, `BillingAccountCancelled`; status `FAILED`; billing account `CANCELLED`; error email in Mailpit.
 - [x] The UI reconnects and recovers state with `GET`.
-- [ ] `pnpm smoke` covers both scenarios.
-- [ ] Runbook and demo script are written.
-- [ ] The flow can be explained without reading the code.
+- [x] `pnpm smoke` covers both scenarios.
+- [x] The root `README.md` documents setup, verification, architecture and limits.
+- [ ] The flow can be explained without reading the code. *(Human task, not a code artifact.)*
 
 ## Handoff
 
-- Repo state: Phase 1 plus Phase 2 increments 1, 2 and 3. `notification-service` consumes `activation.events` with group `notification-svc`, stores one document per `{ activationId, eventType }` in `notification.notifications` (unique compound index), and sends the email with `nodemailer` to Mailpit. `ActivationFailedPayload` includes `planId`.
+- Repo state: Phase 1 plus **all Phase 2 increments (1–5)**; `docs/plan-fase-2.md` is closed. `notification-service` consumes `activation.events` with group `notification-svc`, stores one document per `{ activationId, eventType }` in `notification.notifications` (unique compound index), and sends the email with `nodemailer` to Mailpit. `ActivationFailedPayload` includes `planId`. `apps/demo-ui` ships as an nginx image (`apps/demo-ui/Dockerfile` + `nginx.conf`) published on `5173:80`; Compose starts it with the rest and `VITE_API_URL` is baked at build time. The root `README.md` documents setup, architecture, decisions and limits.
 - Compensation: `billing-service` also consumes `activation.events` with group `billing-svc`. On `ActivationFailed` it cancels a `CREATED` account with a status-guarded update, publishes `BillingAccountCancelled` (`{ billingAccountId, planId, reason }`) to `billing.events`, or stores a `CANCELLED` tombstone in `billing.billing_accounts` when the account does not exist yet. The existing `updateOne(... upsert)` in `handleActivationRequested` ignores a late request when the tombstone exists. `activation-api` records `BillingAccountCancelled` only in the activation history; `steps` and `status` do not change.
 - Increment 1 verification (2026-11-25): happy path reached `ACTIVE` with the welcome email and document `SENT`; `simulateFailure=provisioning` reached `FAILED` with the error email (`planId`, `failedService`, `reason`); deleting the consumer-group offsets replayed both events without new emails; `pnpm smoke` stayed green.
 - Increment 2 verification (2026-11-25): `pnpm smoke` stayed green. `simulateFailure=provisioning` ended `FAILED` with history `ProvisioningFailed` -> `ActivationFailed` -> `BillingAccountCancelled`, billing account `CANCELLED` in Mongo, error email in Mailpit, and billing logs showing the cancellation. A synthetic `ActivationFailed` published before a late `ActivationRequested` created only the `CANCELLED` tombstone; the late request was ignored and no `BillingAccountCreated` was published. A repeated `ActivationFailed` did not publish a second `BillingAccountCancelled`.
 - Increment 3 verification (2026-11-25): `pnpm ws:probe` connected before the POST and received the snapshots in order — happy path `PENDING` -> `IN_PROGRESS` -> `IN_PROGRESS` -> `ACTIVE` with history `ActivationRequested` -> `BillingAccountCreated` -> `ProvisioningCompleted` -> `ActivationCompleted`; failure path `PENDING` -> `IN_PROGRESS` -> `IN_PROGRESS` -> `FAILED` -> `FAILED`, where the last snapshot adds `BillingAccountCancelled` to the history without changing the status. CORS answered `access-control-allow-origin: http://localhost:5173` on the HTTP preflight (204) and on the Socket.IO handshake (200). The last snapshot matched `GET /activations/:id`, and `pnpm smoke` stayed green. `GET /activations/:id` now returns the same snapshot shape as the WebSocket event (`activationId` instead of `_id`), and `scripts/smoke-test.mjs` logs `activation.activationId`.
 - Increment 4 verification (2026-11-26): `apps/demo-ui` (Vite + React + Tailwind, port `5173`) runs against the real API and socket. Scenario 1 from the browser: `ACTIVE`, billing and provisioning `OK`, history `ActivationRequested` -> `BillingAccountCreated` -> `ProvisioningCompleted` -> `ActivationCompleted`, welcome email in Mailpit. Scenario 2 (`simulateFailure=provisioning`): `FAILED`, billing shown as `ANULADA` (derived from `BillingAccountCancelled`), history with `ProvisioningFailed` -> `ActivationFailed` -> `BillingAccountCancelled`, billing account `CANCELLED` in Mongo, error email in Mailpit. Stopping `activation-api` showed "Sin conexión"; starting it again reconnected and refetched the tracked activations with `GET`. `pnpm smoke` and `pnpm ws:probe` stayed green and their activations were not listed in the UI (the list only tracks ids created by the UI). `libs/contracts/src/activation.ts` now owns `ActivationSnapshot`/`ActivationStatus` and the step/history types, shared by the API and the UI. Late results: `registerStepResult()` now stores a result that arrives after the saga closed (`ACTIVE`/`FAILED`) in `steps` without changing `status`, only when that step is still missing; verified with `simulateFailure=billing` (billing fails in ~20 ms, provisioning completes ~3 s later): the activation stays `FAILED`, Mongo ends with `steps.billing: FAILED` and `steps.provisioning: OK`, and the UI shows both steps. A redelivery does not overwrite the step and falls back to history-only.
-- Known limitations: no `processed_events`, retries or DLQ (Phase 3); a redelivered `BillingAccountCancelled` could append a duplicate history entry; if publishing the cancellation fails after the account is marked `CANCELLED`, there is no retry; cross-topic ordering can still produce a `BillingAccountCreated` after a cancellation in a rare race, but the account ends `CANCELLED`; the notification document is inserted before sending, so an SMTP failure leaves it `FAILED` without retry until Phase 3; the push channel works with a single `activation-api` instance (no Socket.IO Redis adapter) and does not replay snapshots emitted while no client was connected. The UI list lives in `localStorage` per browser (no server-side list endpoint), and the production build/serving of the UI is increment 5.
-- Next session: increment 5 (packaging, smoke, documentation). Read `AGENTS.md` and the increment 5 section first; update this Status/Handoff and `AGENTS.md` when it lands. The UI is not in `docker-compose.yml` yet: increment 5 adds its multi-stage image (pnpm build → nginx) on `5173` with `VITE_API_URL` set at build time.
-- Baseline commands: `docker compose up -d --build`, `pnpm smoke` and `pnpm ws:probe`.
+- Increment 5 verification (2026-12-01): `docker compose down` + `docker compose up -d --build` built five images and started the stack (Kafka, Mongo and Mailpit healthy; init jobs exited 0; apps running; `demo-ui` healthy). `pnpm smoke` passed three times — scenario 1 `ACTIVE` with 4 events and welcome email, scenario 2 `FAILED` with 5 events ending in `BillingAccountCancelled` and the error email — and `pnpm ws:probe` passed with `cancellationObserved: true`. nginx served the built bundle (`/assets/*.js`, immutable cache, SPA fallback, baked `localhost:3000`), and a browser run from the built UI received `PENDING` → `IN_PROGRESS` → `ACTIVE` over the socket. Mongo showed the failed activations as `CANCELLED` with the provisioning cancellation reason, and Mailpit's API returned exactly the expected emails for the unique smoke/probe recipients.
+- Known limitations: no `processed_events`, retries or DLQ (Phase 3); a redelivered `BillingAccountCancelled` could append a duplicate history entry; if publishing the cancellation fails after the account is marked `CANCELLED`, there is no retry; cross-topic ordering can still produce a `BillingAccountCreated` after a cancellation in a rare race, but the account ends `CANCELLED`; the notification document is inserted before sending, so an SMTP failure leaves it `FAILED` without retry until Phase 3; the push channel works with a single `activation-api` instance (no Socket.IO Redis adapter) and does not replay snapshots emitted while no client was connected. The UI list lives in `localStorage` per browser (no server-side list endpoint); the Compose UI occupies `5173`, so Vite dev requires `docker compose stop demo-ui`; the UI loads Google Fonts and falls back to system fonts without internet.
+- Next step: Phase 3 (not started). Scope from the spec: `processed_events` idempotency, retries with backoff and DLQ, `crm-analytics`, and demo scenarios 3–5. No Phase 3 plan exists yet; read `AGENTS.md` before starting it.
+- Baseline commands: `docker compose up -d --build`, `pnpm smoke`, `pnpm ws:probe`; the demo runs from <http://localhost:5173> with Kafka UI (<http://localhost:8080>) and Mailpit (<http://localhost:8025>).
 
 ## References
 
+- `README.md`
 - `docs/TP8_POC_Activacion_de_Servicios_con_Kafka.md`
 - `docs/diagrams/incremento-3-websocket.md`
 - `AGENTS.md`
