@@ -1,20 +1,20 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import type { HydratedDocument } from 'mongoose';
-import { SIMULATE_FAILURE } from '@poc/contracts';
-import type { EventType, SimulateFailure } from '@poc/contracts';
-
-export const ACTIVATION_STATUSES = [
-  'PENDING',
-  'IN_PROGRESS',
-  'ACTIVE',
-  'FAILED',
-] as const;
-export type ActivationStatus = (typeof ACTIVATION_STATUSES)[number];
+import {
+  ACTIVATION_STATUSES,
+  SIMULATE_FAILURE,
+} from '@poc/contracts';
+import type {
+  ActivationStatus,
+  ActivationStepStatus,
+  EventType,
+  SimulateFailure,
+} from '@poc/contracts';
 
 @Schema({ _id: false })
 class StepResult {
   @Prop({ type: String })
-  status: 'OK' | 'FAILED';
+  status: ActivationStepStatus;
   @Prop()
   at: Date;
 }

@@ -1,39 +1,13 @@
-import type { EventType, SimulateFailure } from '@poc/contracts';
-import type {
-  ActivationDocument,
-  ActivationStatus,
-} from './activations.schema';
+import type { ActivationSnapshot } from '@poc/contracts';
+import type { ActivationDocument } from './activations.schema';
 
-export interface ActivationStepSnapshot {
-  status: 'OK' | 'FAILED';
-  at: string;
-}
-
-export interface ActivationHistoryEntrySnapshot {
-  eventType: EventType;
-  at: string;
-}
-
-// Estado completo de una activación. Es el MISMO contrato para el GET y para
-// el evento de WebSocket, así la UI nunca tiene que dealiar con dos formas
-// distintas del mismo dato.
-//
-// Se manda el snapshot entero y no solo el evento nuevo: el cliente reemplaza
-// su estado y no necesita aplicar parches en orden. Las fechas viajan como
-// strings ISO.
-export interface ActivationSnapshot {
-  activationId: string;
-  customerId: string;
-  planId: string;
-  status: ActivationStatus;
-  simulateFailure: SimulateFailure;
-  steps: {
-    billing?: ActivationStepSnapshot;
-    provisioning?: ActivationStepSnapshot;
-  };
-  history: ActivationHistoryEntrySnapshot[];
-  updatedAt: string;
-}
+// El contrato del snapshot vive en @poc/contracts porque lo consumen la API y
+// demo-ui. Se re-exporta para que gateway y publisher no cambien sus imports.
+export type {
+  ActivationHistoryEntrySnapshot,
+  ActivationSnapshot,
+  ActivationStepSnapshot,
+} from '@poc/contracts';
 
 // Mongoose agrega createdAt/updatedAt por la option timestamps:true, pero no
 // los declara en la clase del schema, así que el tipo del documento los
