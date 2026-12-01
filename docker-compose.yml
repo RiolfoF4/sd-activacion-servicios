@@ -12,6 +12,7 @@
 #   billing-service      → consume ActivationRequested y activation.events; crea y cancela la cuenta
 #   provisioning-service → consume ActivationRequested y aprovisiona la línea
 #   notification-service → consume activation.events y manda el email
+#   demo-ui              → build de Vite servido por nginx (puerto 5173)
 #
 # Uso: docker compose up -d --build
 # =============================================================================
@@ -281,4 +282,34 @@ services:
       mailpit:
         condition: service_healthy
     init: true
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # 8. DEMO UI (build de Vite servido por nginx)
+  # ---------------------------------------------------------------------------
+  # Origen para el navegador: http://localhost:5173 (el mismo puerto que usa
+  # Vite en desarrollo y el que permite el CORS de activation-api).
+  #
+  # VITE_API_URL se hornea en el bundle en BUILD TIME: si cambia la URL de la
+  # API hay que reconstruir con `docker compose build demo-ui`; un restart no
+  # alcanza. El default sirve para la demo local, donde el navegador corre en
+  # el host y llega a la API por localhost:3000.
+  demo-ui:
+    build:
+      context: .
+      dockerfile: apps/demo-ui/Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:3000}
+    ports:
+      - "5173:80"                         # host 5173 (CORS) → nginx 80
+    depends_on:
+      activation-api:
+        condition: service_started
+    healthcheck:
+      # nginx:alpine trae wget de busybox; alcanza para comprobar que sirve.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
     restart: unless-stopped
