@@ -181,7 +181,7 @@ export class ActivationsService {
     );
 
     if (!updatedActivation) {
-      await this.recordHistoryOnly(envelope);
+      await this.recordLateStepResult(service, envelope, status, at);
       return;
     }
 
@@ -202,6 +202,49 @@ export class ActivationsService {
     }
 
     await this.completeActivationIfReady(updatedActivation._id);
+  }
+
+  // La saga ya terminó (ACTIVE o FAILED) y el resultado del servicio llegó
+  // tarde. Se guarda el paso para que el snapshot cuente qué hizo cada
+  // servicio, pero no se toca el status: una saga cerrada no se reabre.
+  private async recordLateStepResult(
+    service: 'billing' | 'provisioning',
+    envelope: Envelope<unknown>,
+    status: 'OK' | 'FAILED',
+    at: Date,
+  ): Promise<void> {
+    const updatedActivation = await this.activationModel.findOneAndUpdate(
+      {
+        _id: envelope.correlationId,
+        status: { $in: ['ACTIVE', 'FAILED'] },
+        // No pisar un resultado ya registrado (por ejemplo, una redelivery).
+        [`steps.${service}`]: { $exists: false },
+      },
+      {
+        $set: {
+          [`steps.${service}`]: { status, at },
+        },
+        $push: {
+          history: {
+            eventType: envelope.eventType,
+            at,
+          },
+        },
+      },
+      { returnDocument: 'after' },
+    );
+
+    if (updatedActivation) {
+      this.logger.log(
+        `Resultado tardío de ${service} registrado sin cambiar el status: ${status} (activación=${envelope.correlationId}, eventType=${envelope.eventType})`,
+      );
+      this.publisher.publishSnapshot(updatedActivation);
+      return;
+    }
+
+    // No hay paso nuevo que guardar: queda solo el historial (o el warning si
+    // la activación no existe).
+    await this.recordHistoryOnly(envelope);
   }
 
   private async recordHistoryOnly(envelope: Envelope<unknown>): Promise<void> {
