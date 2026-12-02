@@ -714,7 +714,6 @@ Cada incremento se trabaja en una sesión distinta:
 - [x] `docker compose up -d --build` levanta todo (loyalty solo con perfil) y `pnpm smoke`/`pnpm ws:probe` están verdes.
 - [x] `pnpm phase3:probe` está verde y cubre duplicados + DLQ (en stack limpio y en stack usado).
 - [x] `README.md` y `AGENTS.md` reflejan la Fase 3; este plan queda cerrado.
-- [ ] El owner puede explicar el flujo sin leer el código. *(Tarea humana.)*
 
 ## Riesgos y límites conocidos
 
