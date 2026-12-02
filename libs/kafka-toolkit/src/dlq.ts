@@ -1,9 +1,15 @@
 // =============================================================================
 // dlq.ts — Forma del mensaje que se publica en <topic>.dlq
 // =============================================================================
-// El mensaje original se publica TAL CUAL (misma key, mismos bytes de value,
-// mismos headers) y se le agregan headers de diagnóstico con el prefijo x-dlq-.
-// Así la DLQ es re-publicable a mano: el mensaje sigue siendo el original.
+// El mensaje original se publica con la misma key, el mismo value y los mismos
+// headers, y se le agregan headers de diagnóstico con el prefijo x-dlq-. Así la
+// DLQ es re-publicable a mano: el mensaje sigue siendo el original.
+//
+// Ojo: `KafkaContext.getMessage()` NO devuelve los bytes crudos. Nest parsea el
+// mensaje antes de entregarlo al handler (`KafkaParser`), así que `value` llega
+// como objeto JS y `key` como string. Por eso acá se vuelve a serializar el
+// value a JSON: el contenido se conserva, pero el formato exacto (espacios,
+// orden de claves) puede diferir del que publicó el productor original.
 //
 // Lógica pura (sin Nest ni Kafka en runtime) para poder testearla.
 // =============================================================================
@@ -26,8 +32,9 @@ export const DLQ_HEADERS = {
 export const MAX_DLQ_REASON_LENGTH = 1000;
 
 export interface DlqSourceMessage {
-  key?: Buffer | string | null;
-  value?: Buffer | string | null;
+  // unknown a propósito: Nest ya parseó el mensaje (value objeto, key string).
+  key?: unknown;
+  value?: unknown;
   headers?: IHeaders;
 }
 
@@ -68,6 +75,14 @@ function truncate(text: string): string {
     : text;
 }
 
+// KafkaJS solo acepta Buffer/string/null en key y value. Nest entrega el value
+// ya parseado, así que un objeto se vuelve a serializar con JSON.stringify.
+function encodeBody(value: unknown): Buffer | string | null {
+  if (value === null || value === undefined) return null;
+  if (Buffer.isBuffer(value) || typeof value === 'string') return value;
+  return JSON.stringify(value);
+}
+
 /**
  * Arma el registro a publicar en la DLQ: conserva key/value/headers originales
  * y agrega los headers que permiten ubicar el mensaje y saber qué grupo falló
@@ -96,8 +111,8 @@ export function buildDlqRecord(input: DlqMessageInput): DlqRecord {
     topic: dlqTopicFor(topic),
     messages: [
       {
-        key: message.key,
-        value: message.value ?? null,
+        key: encodeBody(message.key),
+        value: encodeBody(message.value),
         headers: {
           // Los headers originales primero: los de diagnóstico no se pisan
           // porque usan un prefijo propio.

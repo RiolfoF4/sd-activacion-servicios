@@ -73,4 +73,28 @@ describe('buildDlqRecord', () => {
     expect(headers[DLQ_HEADERS.reason]).toBe('texto plano');
     expect(headers[DLQ_HEADERS.errorName]).toBe('Error');
   });
+
+  it('serializa el value que Nest ya parseó (objeto) y la key string', () => {
+    // Es lo que entrega KafkaContext.getMessage(): Nest parsea el JSON antes
+    // de llamar al handler, así que el value llega como objeto.
+    const record = build({
+      message: {
+        key: 'cliente-1',
+        value: { eventId: 'evt-1', payload: { planId: 'PLAN-1' } },
+        headers: {},
+      },
+    });
+
+    expect(record.messages[0].value).toBe(
+      '{"eventId":"evt-1","payload":{"planId":"PLAN-1"}}',
+    );
+    expect(record.messages[0].key).toBe('cliente-1');
+  });
+
+  it('un mensaje sin value viaja como null', () => {
+    const record = build({ message: { key: 'cliente-1' } });
+
+    expect(record.messages[0].value).toBeNull();
+    expect(record.messages[0].key).toBe('cliente-1');
+  });
 });
