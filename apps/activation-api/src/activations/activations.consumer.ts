@@ -15,6 +15,7 @@ import {
   type ProvisioningFailedPayload,
 } from '@poc/contracts';
 import type { ProcessedEventMetadata } from '@poc/kafka-toolkit';
+import { KafkaConsumerGuard } from '@poc/kafka-toolkit';
 import { ActivationsService } from './activations.service';
 
 type BillingResultPayload =
@@ -28,7 +29,10 @@ type ProvisioningResultPayload =
 export class ActivationsConsumer {
   private readonly logger = new Logger(ActivationsConsumer.name);
 
-  constructor(private readonly activationsService: ActivationsService) {}
+  constructor(
+    private readonly activationsService: ActivationsService,
+    private readonly kafkaGuard: KafkaConsumerGuard,
+  ) {}
 
   @EventPattern(TOPICS.billingEvents)
   async onBillingResult(
@@ -40,7 +44,19 @@ export class ActivationsConsumer {
       rawContext,
       TOPICS.billingEvents,
     );
-    await this.activationsService.handleBillingResult(envelope, metadata);
+
+    // Un fallo técnico de la saga se reintenta (1s/2s/4s) y, si persiste, el
+    // mensaje original va a billing.events.dlq. La transacción de runOnce
+    // aborta, así que el eventId no queda en processed_events.
+    await this.kafkaGuard.run(
+      {
+        topic: TOPICS.billingEvents,
+        eventId: envelope.eventId,
+        eventType: envelope.eventType,
+      },
+      rawContext as KafkaContext,
+      () => this.activationsService.handleBillingResult(envelope, metadata),
+    );
   }
 
   @EventPattern(TOPICS.provisioningEvents)
@@ -53,7 +69,17 @@ export class ActivationsConsumer {
       rawContext,
       TOPICS.provisioningEvents,
     );
-    await this.activationsService.handleProvisioningResult(envelope, metadata);
+
+    await this.kafkaGuard.run(
+      {
+        topic: TOPICS.provisioningEvents,
+        eventId: envelope.eventId,
+        eventType: envelope.eventType,
+      },
+      rawContext as KafkaContext,
+      () =>
+        this.activationsService.handleProvisioningResult(envelope, metadata),
+    );
   }
 
   // Loguea la recepción y devuelve los metadatos que usa la idempotencia.

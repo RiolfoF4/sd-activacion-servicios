@@ -13,6 +13,7 @@ import {
   type Envelope,
 } from '@poc/contracts';
 import type { ProcessedEventMetadata } from '@poc/kafka-toolkit';
+import { KafkaConsumerGuard } from '@poc/kafka-toolkit';
 import { BillingService } from './billing.service';
 
 type ActivationResultPayload =
@@ -22,7 +23,10 @@ type ActivationResultPayload =
 export class BillingConsumer {
   private readonly logger = new Logger(BillingConsumer.name);
 
-  constructor(private readonly billingService: BillingService) {}
+  constructor(
+    private readonly billingService: BillingService,
+    private readonly kafkaGuard: KafkaConsumerGuard,
+  ) {}
 
   @EventPattern(TOPICS.activationRequested)
   async onActivationRequested(
@@ -35,7 +39,19 @@ export class BillingConsumer {
       TOPICS.activationRequested,
     );
 
-    await this.billingService.handleActivationRequested(envelope, metadata);
+    // El guard reintenta un fallo técnico (1s/2s/4s) y, si no alcanza, publica
+    // el mensaje original en activation.requested.dlq. Un simulateFailure no
+    // pasa por acá: termina publicando BillingFailed, sin excepción.
+    await this.kafkaGuard.run(
+      {
+        topic: TOPICS.activationRequested,
+        eventId: envelope.eventId,
+        eventType: envelope.eventType,
+      },
+      rawContext as KafkaContext,
+      () =>
+        this.billingService.handleActivationRequested(envelope, metadata),
+    );
   }
 
   @EventPattern(TOPICS.activationEvents)
@@ -61,9 +77,18 @@ export class BillingConsumer {
       TOPICS.activationEvents,
     );
 
-    await this.billingService.handleActivationFailed(
-      envelope as Envelope<ActivationFailedPayload>,
-      metadata,
+    await this.kafkaGuard.run(
+      {
+        topic: TOPICS.activationEvents,
+        eventId: envelope.eventId,
+        eventType: envelope.eventType,
+      },
+      rawContext as KafkaContext,
+      () =>
+        this.billingService.handleActivationFailed(
+          envelope as Envelope<ActivationFailedPayload>,
+          metadata,
+        ),
     );
   }
 

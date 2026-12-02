@@ -47,7 +47,9 @@ export class NotificationService implements OnModuleInit {
 
     const email = this.buildEmail(envelope);
 
-    // 1. Reservar la notificación. Si ya existe, este evento es un duplicado.
+    // 1. Reservar la notificación. Si ya existe y no está SENT, se retoma: el
+    //    guard reintenta el mismo evento y un reproceso manual desde la DLQ
+    //    tiene que poder volver a intentar el envío.
     const notification = await this.claim(envelope, email);
     if (!notification) return;
 
@@ -57,7 +59,7 @@ export class NotificationService implements OnModuleInit {
 
       // 3. Marcar la notificación como enviada.
       await this.notificationModel.updateOne(
-        { _id: notification._id },
+        { _id: notification._id, status: { $ne: 'SENT' } },
         {
           $set: {
             status: 'SENT',
@@ -73,15 +75,34 @@ export class NotificationService implements OnModuleInit {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
 
-      // No relanzamos: el documento fue reservado y un reintento de Kafka
-      // chocaría contra el índice único. El reintento real es de Fase 3.
-      await this.notificationModel.updateOne(
-        { _id: notification._id },
-        { $set: { status: 'FAILED', error: message } },
-      );
+      // Estado consistente y auditable: el documento queda FAILED, no SENT. Un
+      // reproceso lo retoma (ver claim).
+      await this.markFailed(notification._id.toString(), message);
 
       this.logger.error(
         `Falló el envío de ${eventType} (activación=${correlationId}, destinatario=${email.to}): ${message}`,
+      );
+
+      // Se relanza para que el guard reintente con espera creciente y, si
+      // persiste, publique el evento en activation.events.dlq.
+      throw error;
+    }
+  }
+
+  private async markFailed(
+    notificationId: string,
+    error: string,
+  ): Promise<void> {
+    try {
+      await this.notificationModel.updateOne(
+        { _id: notificationId, status: { $ne: 'SENT' } },
+        { $set: { status: 'FAILED', error } },
+      );
+    } catch (mongoError) {
+      // Si ni siquiera se puede marcar, el documento queda PENDING: el guard
+      // reintenta igual y un reproceso también lo puede retomar.
+      this.logger.error(
+        `No se pudo marcar la notificación ${notificationId} como FAILED: ${mongoError instanceof Error ? mongoError.message : String(mongoError)}`,
       );
     }
   }
@@ -100,13 +121,43 @@ export class NotificationService implements OnModuleInit {
         status: 'PENDING',
       });
     } catch (error) {
-      if (this.isDuplicateKey(error)) {
+      if (!this.isDuplicateKey(error)) {
+        throw error;
+      }
+
+      // Ya existe un documento para (activación, tipo de evento). Un SENT es un
+      // duplicado real y se ignora; PENDING/FAILED se retoman para que el
+      // reintento del guard y el reproceso manual desde la DLQ no choquen
+      // contra el índice único.
+      const resumed = await this.notificationModel.findOneAndUpdate(
+        {
+          activationId: envelope.correlationId,
+          eventType: envelope.eventType,
+          status: { $ne: 'SENT' },
+        },
+        {
+          $set: {
+            status: 'PENDING',
+            recipient: email.to,
+            subject: email.subject,
+          },
+          $unset: { error: 1 },
+        },
+        { returnDocument: 'after' },
+      );
+
+      if (!resumed) {
         this.logger.log(
           `Activación ${envelope.correlationId} ya notificada (${envelope.eventType}), se ignora el evento repetido`,
         );
         return null;
       }
-      throw error;
+
+      this.logger.warn(
+        `Notificación ${envelope.eventType} retomada (activación=${envelope.correlationId}, id=${resumed._id.toString()}): se reintenta el envío`,
+      );
+
+      return resumed;
     }
   }
 

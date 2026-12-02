@@ -11,6 +11,7 @@ import {
   type ActivationFailedPayload,
   type Envelope,
 } from '@poc/contracts';
+import { KafkaConsumerGuard } from '@poc/kafka-toolkit';
 import { NotificationService } from './notification.service';
 
 type ActivationResultPayload =
@@ -20,7 +21,10 @@ type ActivationResultPayload =
 export class NotificationConsumer {
   private readonly logger = new Logger(NotificationConsumer.name);
 
-  constructor(private readonly notificationService: NotificationService) {}
+  constructor(
+    private readonly notificationService: NotificationService,
+    private readonly kafkaGuard: KafkaConsumerGuard,
+  ) {}
 
   @EventPattern(TOPICS.activationEvents)
   async onActivationResult(
@@ -37,6 +41,17 @@ export class NotificationConsumer {
       `${envelope.eventType} recibido (activación=${envelope.correlationId}, eventId=${envelope.eventId}, key=${key}, partition=${context.getPartition()}, offset=${message.offset})`,
     );
 
-    await this.notificationService.handleActivationResult(envelope);
+    // Si SMTP falla, el guard reintenta (1s/2s/4s) y el servicio retoma la
+    // notificación existente; si sigue fallando, el evento va a
+    // activation.events.dlq y la notificación queda FAILED (reprocesable).
+    await this.kafkaGuard.run(
+      {
+        topic: TOPICS.activationEvents,
+        eventId: envelope.eventId,
+        eventType: envelope.eventType,
+      },
+      context,
+      () => this.notificationService.handleActivationResult(envelope),
+    );
   }
 }

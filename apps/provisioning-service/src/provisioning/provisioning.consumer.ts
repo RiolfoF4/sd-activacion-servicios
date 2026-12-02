@@ -11,13 +11,17 @@ import {
   type Envelope,
 } from '@poc/contracts';
 import type { ProcessedEventMetadata } from '@poc/kafka-toolkit';
+import { KafkaConsumerGuard } from '@poc/kafka-toolkit';
 import { ProvisioningService } from './provisioning.service';
 
 @Controller()
 export class ProvisioningConsumer {
   private readonly logger = new Logger(ProvisioningConsumer.name);
 
-  constructor(private readonly provisioningService: ProvisioningService) {}
+  constructor(
+    private readonly provisioningService: ProvisioningService,
+    private readonly kafkaGuard: KafkaConsumerGuard,
+  ) {}
 
   @EventPattern(TOPICS.activationRequested)
   async onActivationRequested(
@@ -46,9 +50,18 @@ export class ProvisioningConsumer {
       offset,
     };
 
-    await this.provisioningService.handleActivationRequested(
-      envelope,
-      metadata,
+    // El guard reintenta un fallo técnico (1s/2s/4s) y, si no alcanza, publica
+    // el mensaje original en activation.requested.dlq. La espera simulada de
+    // 1-3 s se repite en cada intento: por eso el caso peor ronda los 20 s.
+    await this.kafkaGuard.run(
+      {
+        topic: TOPICS.activationRequested,
+        eventId: envelope.eventId,
+        eventType: envelope.eventType,
+      },
+      context,
+      () =>
+        this.provisioningService.handleActivationRequested(envelope, metadata),
     );
   }
 }

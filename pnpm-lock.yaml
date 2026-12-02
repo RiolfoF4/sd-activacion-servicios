@@ -439,6 +439,9 @@ importers:
       '@poc/contracts':
         specifier: workspace:*
         version: link:../../libs/contracts
+      '@poc/kafka-toolkit':
+        specifier: workspace:*
+        version: link:../../libs/kafka-toolkit
       kafkajs:
         specifier: ^2.2.4
         version: 2.2.4
