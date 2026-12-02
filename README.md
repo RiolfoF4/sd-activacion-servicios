@@ -161,19 +161,48 @@ docker compose logs -f loyalty-service
 estados, el de Mongo y el offset del grupo. Si se borra solo uno, el replay no
 vuelve a empezar desde el principio.
 
+**El orden importa**: primero se borran los offsets (el grupo) y después la
+base. Si el borrado del grupo falla y la base ya estaba dropeada, el replay no
+reprocesa nada (los offsets siguen confirmados) y parece que loyalty no
+funciona.
+
 ```bash
-# 1. Parar loyalty (el grupo tiene que estar vacío para poder borrar sus offsets)
+# 1. Parar loyalty
 docker compose --profile loyalty stop loyalty-service
 
-# 2. Borrar la base de loyalty
-docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('loyalty').dropDatabase()"
+# 2. Esperar a que el contenedor haya SALIDO del grupo. Parar el contenedor no
+#    alcanza: Kafka puede seguir viéndolo como miembro un instante más y el
+#    borrado del grupo falla con "GroupNotEmptyException: The group is not empty".
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --describe --group loyalty-svc --members
 
-# 3. Borrar el grupo: así vuelve a arrancar desde el principio del topic
+#    Cuando ya no queden miembros, el comando tiene que decir:
+#      Consumer group 'loyalty-svc' has no active members.
+#    Si todavía aparece una fila con un CONSUMER-ID, esperá unos segundos y
+#    repetí el comando hasta que salga ese mensaje.
+
+# 3. Borrar el grupo: se pierden los offsets y el consumidor vuelve a arrancar
+#    desde el principio del topic
 docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
   --bootstrap-server localhost:9092 --delete --group loyalty-svc
 
-# 4. Volver a levantarlo: reprocesa todo el historial y vuelve a otorgar los puntos
+#    Tiene que responder: Deletion of requested consumer groups ('loyalty-svc') was successful.
+
+# 4. Recién ahora borrar la base de loyalty
+docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('loyalty').dropDatabase()"
+
+# 5. Volver a levantarlo: reprocesa todo el historial y vuelve a otorgar los puntos
 docker compose --profile loyalty up -d loyalty-service
+```
+
+**Cómo comprobar que el replay funcionó**: los premios vuelven a ser > 0 y el
+grupo queda en lag 0.
+
+```bash
+docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('loyalty').points_awards.countDocuments()"
+
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --describe --group loyalty-svc
 ```
 
 Para dejar el stack como estaba: `docker compose --profile loyalty stop
