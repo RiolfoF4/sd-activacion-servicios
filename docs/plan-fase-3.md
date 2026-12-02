@@ -1,9 +1,9 @@
 # Plan de Fase 3 — Robusta
 
-**Estado:** incrementos 1, 2, 3 y 4 completos — incrementos 5–6 en plan
+**Estado:** incrementos 1, 2, 3, 4 y 5 completos — incremento 6 en plan
 **Fase:** 3
 **Línea base:** Fase 2 completa y verificada (2026-12-01); `pnpm smoke` y `pnpm ws:probe` verdes.
-**Próximo incremento:** 5 — `loyalty-service` y los escenarios 3–5.
+**Próximo incremento:** 6 — cierre de Fase 3 (`pnpm phase3:probe` + estado final del README y de `AGENTS.md`).
 **Fuente de verdad:** este archivo. Cada sesión actualiza su sección, el handoff y `AGENTS.md`.
 
 ## Alcance
@@ -470,15 +470,18 @@ Cada incremento se trabaja en una sesión distinta:
 - Log de eventos y trazabilidad por `correlationId`.
 - Orden por partición vs orden entre topics.
 
-**Handoff para el incremento 5:**
+**Handoff para el incremento 5:** *(tomado y completado el 2026-12-02; se conserva como registro de lo que dejó el incremento 4)*
 
 - Base `crm_analytics`, colección `event_log`, grupo `crm-analytics-svc`.
 - El índice único `eventId_unique` es la idempotencia; no hay `processed_events` ni transacciones.
 - Traza: `db.getSiblingDB('crm_analytics').event_log.find({correlationId}).sort({occurredAt:1,receivedAt:1})`.
 - Replay: grupo nuevo o reset de offsets a `earliest` con el servicio detenido (`pnpm crm:probe` lo automatiza); en ambos casos no duplica.
 - Limitaciones: no registra las DLQ, `event_log` no tiene TTL y el orden entre topics es por relojes, no por Kafka.
+- **Resolución:** `loyalty-service` repite el mismo molde (base propia, grupo propio, `fromBeginning: true`, idempotencia por índice único sin `processed_events`) y agrega lo que CRM no tenía: el perfil de Compose `loyalty` y el replay del historial completo. Ver la sección 5.
 
 ### 5. loyalty-service y escenarios 3–5
+
+**Estado:** completado (2026-12-02).
 
 **Objetivo:** demostrar las propiedades operativas de Kafka con un consumidor nuevo y tres escenarios: servicio caído (lag), escalado de billing (particiones y consumer group) y replay del historial (grupo nuevo desde el inicio).
 
@@ -519,29 +522,71 @@ Cada incremento se trabaja en una sesión distinta:
 - ¿Qué comandos exactos van al README para los escenarios 3, 4 y 5, y cómo se limpia?
 - ¿Loyalty queda fuera de `pnpm smoke`? (Recomendado: sí, es un perfil de demo.)
 
+**Decisiones tomadas (2026-12-02):**
+
+| Pregunta | Elección | Por qué |
+|---|---|---|
+| Topic y evento | Consume `activation.events` y otorga puntos **solo** con `ActivationCompleted` | Es el evento que significa "servicio activado". `ActivationFailed` se ignora (como billing ignora `ActivationCompleted`): no hay efecto que hacer y no queda registrado como procesado. |
+| Qué son "puntos" | **100 puntos** por activación completada; una fila por activación en `loyalty.points_awards` | Número redondo y legible de un vistazo en la demo. El total de un cliente es la suma de sus filas: un contador materializado por cliente serían dos escrituras y una transacción, y no aporta a la demo. |
+| Base, colección y grupo | Base `loyalty`, colección `points_awards`, grupo y client id `loyalty-svc` | Sigue la convención de los demás consumidores (`billing-svc`, `provisioning-svc`, `notification-svc`, `crm-analytics-svc`): una base por servicio y un grupo propio. |
+| Idempotencia | **Solo** el índice único `activationId_unique` de `points_awards`. **Sin** `processed_events` | La regla de negocio es "una activación otorga puntos una sola vez", así que la barrera es la activación, no el mensaje: hasta dos `ActivationCompleted` distintos de la misma activación no pueden dar dos premios. Una sola escritura + índice único = insert atómico; un `processed_events` sería una segunda barrera para el mismo efecto (y una transacción que no aporta nada). |
+| Replay | Grupo **nuevo** (`fromBeginning: true`) + base vacía; para repetir, borrar la base **y** el grupo | Un grupo sin offsets arranca en `earliest` y lee todo el historial retenido. Si solo se borra Mongo, el offset ya está confirmado y no se reprocesa nada; si solo se borra el grupo, el índice único descarta todo y no se ve el replay "en limpio". |
+| Cómo se muestra el resultado | Mongo (`loyalty.points_awards`), logs (una línea por premio y una por descarte) y Kafka UI (grupo + lag) | No hay HTTP ni UI para loyalty (fuera de alcance). Los tres canales ya existen en la demo. |
+| Qué va al README | Una sola sección "Escenarios 3–5 (guion de la demo)" con los comandos exactos, qué observar y cómo limpiar | Decisión de fase: sin documento operativo aparte. El estado general, la arquitectura y los límites del README los actualiza el incremento 6 (los revisa el owner a mano). |
+| Loyalty en `pnpm smoke` | **Fuera** | Es un perfil de demo que no arranca en el `up` normal; `smoke` tiene que seguir siendo el criterio de aceptación del flujo 1–2 y no puede depender de un perfil opcional. |
+| Reintentos y DLQ | `KafkaConsumerGuard` del `@poc/kafka-toolkit`, como los otros cuatro consumidores | Un fallo técnico (payload inválido) se reintenta 3 veces (1s/2s/4s) y, si persiste, termina en `activation.events.dlq` con los headers `x-dlq-*` del grupo `loyalty-svc`. El premio es re-entrante porque el índice único descarta el segundo intento. |
+
+**Implementado:**
+
+- `apps/loyalty-service`: app NestJS sin HTTP (`main.ts` solo arranca el microservicio Kafka, sin `listen()`), con `ConfigModule` + `MongooseModule`.
+- `src/loyalty/point-award.schema.ts`: colección `points_awards` (`customerId`, `activationId`, `eventId`, `eventType`, `planId`, `points`, `awardedAt`, `topic`, `partition`, `offset`, `payload`) con los índices `activationId_unique` (único) y `customerId_lookup`. `model.init()` en `onModuleInit` garantiza que el índice existe antes de consumir.
+- `src/loyalty/loyalty.service.ts`: `award()` inserta el premio y, si el insert choca con `activationId_unique`, lo descarta con `isDuplicateKey` (WARN `Puntos ya otorgados, duplicado descartado`). Cualquier otro error se propaga para que el guard reintente.
+- `src/loyalty/loyalty.consumer.ts`: un `@EventPattern(TOPICS.activationEvents)`; ignora `ActivationFailed` y envuelve el premio con `KafkaConsumerGuard.run(...)`.
+- `src/loyalty/loyalty.module.ts`: importa `KafkaToolkitModule` (guard + DLQ) y `MongooseModule.forFeature`.
+- Infra: `Dockerfile` copia el manifiesto nuevo y acepta `APP=loyalty-service`; `docker-compose.yml` suma el servicio con `profiles: ["loyalty"]` (base `loyalty`, grupo `loyalty-svc`, `depends_on` de kafka/mongo); `pnpm-lock.yaml` con el importer nuevo.
+- `README.md`: sección nueva "Escenarios 3–5 (guion de la demo)" con los comandos, qué observar y cómo limpiar/resetear. No se tocó el estado general, la arquitectura ni los límites (eso es del incremento 6).
+
+**Verificación (2026-12-02):**
+
+- `pnpm --filter @poc/loyalty-service build` y `lint` → sin errores (oxlint `--type-aware`).
+- `docker compose config --services` **sin** perfil → no lista `loyalty-service`; **con** `--profile loyalty` → sí. `docker compose up -d` no creó ningún container de loyalty; `docker compose --profile loyalty up -d loyalty-service` lo dejó `running`.
+- **Escenario 3 (servicio caído):** con `notification-service` detenido, el grupo `notification-svc` quedó **sin miembros activos** y con `LAG` 1 en cada una de las 3 particiones de `activation.events` (3 en total). Al volver a levantarlo, el lag bajó a 0 y llegó **1 email por activación** (3 en total, sin duplicados).
+- **Escenario 4 (escalado):** con `--scale billing-service=2` el grupo `billing-svc` mostró **2 miembros** con 3 particiones cada uno (las 6 de `activation.requested` + `activation.events` repartidas entre los dos). Los 3 `customerId` del ejemplo cayeron en **3 particiones distintas** de `activation.requested` (los log-end-offset pasaron de 74/71/74 a 75/72/75) y las 3 activaciones terminaron `ACTIVE` con historial completo y **1** cuenta en `billing.billing_accounts` cada una. Al volver a `--scale billing-service=1`, el único consumidor recuperó las 6 particiones.
+- **Escenario 5 (replay):** con el grupo `loyalty-svc` nuevo y la base vacía, loyalty leyó **todo** el historial retenido de `activation.events` (offsets 62/63/69 = log-end, lag 0) y dejó **87 premios para 87 activaciones distintas**: exactamente los 87 `ActivationCompleted` que habían registrado notification y `crm-analytics`. Los demás servicios no cambiaron (mismo número de notificaciones, de cuentas y de filas en `event_log`).
+- **Idempotencia:** re-publicado en `activation.events` el `ActivationCompleted` original de `act-035826` (mismo `eventId`), el log mostró `Puntos ya otorgados, duplicado descartado` y `points_awards` siguió con **87** filas (1 para esa activación).
+- **Replay repetido:** borrado el grupo `loyalty-svc` (offsets) y vuelto a levantarlo con la base intacta → reprocesó todo el historial otra vez, descartó cada copia repetida (el topic tiene 96 `ActivationCompleted` para 88 activaciones distintas: 80 aparecen 1 vez y 8 aparecen 2 veces) y el total de premios quedó en **87** (87 activaciones distintas), sin duplicar.
+- **Reintentos y DLQ:** un `ActivationCompleted` con `planId: { poison: true }` (error de validación de Mongoose) mostró `Intento 1/4 ... 1000 ms`, `2/4 ... 2000 ms`, `3/4 ... 4000 ms` y terminó en `activation.events.dlq` con `x-dlq-consumer-group = loyalty-svc`, `x-dlq-attempts = 4`, `x-dlq-error-name = ValidationError` y el origen (topic/partition/offset). No quedó ningún premio para ese evento. (El mensaje envenenado lo consumieron también los demás grupos del topic: es justamente el fan-out — notification lo registró y CRM lo guardó en `event_log`.)
+- Regresión: `pnpm smoke` y `pnpm ws:probe` verdes con `loyalty-service` en el stack. `pnpm idempotency:probe` también verde.
+- **Hallazgo ajeno a este incremento (para el cierre de fase):** `pnpm crm:probe` **pasa** con todos sus asserts verdes (975 duplicados descartados en el replay, sin duplicados ni pérdidas, DLQ ok, grupo `crm-analytics-svc` con lag 0 y los topics de negocio sin cambios), pero **excede su timeout por defecto de 120 s**: hay que correrlo con `CRM_PROBE_TIMEOUT_MS=420000`. La causa no es loyalty: el historial de la demo acumuló **29 mensajes envenenados** (`activation.requested` 9, `billing.events` 19, `activation.events` 1) y en cada replay el guard los reintenta con backoff 1s/2s/4s (~7 s cada uno) antes de mandarlos otra vez a la DLQ. Como el consumidor de Nest procesa las particiones de a una, el replay tarda ~3–5 min. Cada corrida de `dlq:probe` y de `crm:probe` deja un poison nuevo en el topic, así que el problema se auto-acelera con cada corrida.
+
 **Verificación / DoD:**
 
-- `docker compose up -d` no levanta loyalty; `docker compose --profile loyalty up -d loyalty-service` sí.
-- Escenario 3: el lag se ve en Kafka UI y los 3 emails llegan al levantar notification, exactamente una vez.
-- Escenario 4: Kafka UI muestra 2 consumidores de billing con las 3 particiones repartidas; las 3 activaciones terminan bien y no hay cuentas duplicadas; se puede volver a 1 instancia.
-- Escenario 5: loyalty procesa el historial desde el inicio, otorga una vez por activación completada y no afecta a los demás servicios.
-- Los comandos y resultados esperados de los 3 escenarios están en el README.
-- `pnpm smoke` y `pnpm ws:probe` siguen verdes.
-- Build y lint de la app nueva pasan.
+- [x] `docker compose up -d` no levanta loyalty; `docker compose --profile loyalty up -d loyalty-service` sí.
+- [x] Escenario 3: el lag se ve en Kafka UI y los 3 emails llegan al levantar notification, exactamente una vez.
+- [x] Escenario 4: Kafka UI muestra 2 consumidores de billing con las 3 particiones repartidas; las 3 activaciones terminan bien y no hay cuentas duplicadas; se puede volver a 1 instancia.
+- [x] Escenario 5: loyalty procesa el historial desde el inicio, otorga una vez por activación completada y no afecta a los demás servicios.
+- [x] Los comandos y resultados esperados de los 3 escenarios están en el README.
+- [x] `pnpm smoke` y `pnpm ws:probe` siguen verdes.
+- [x] Build y lint de la app nueva pasan.
 
 **Conceptos para aprender:**
 
-- Consumer lag y `consumer group`.
-- Particiones, rebalanceo y escalado horizontal.
-- `auto.offset.reset=earliest` / `fromBeginning` y replay del log.
-- Perfiles de Compose y por qué un consumidor de demo no arranca por defecto.
+- Consumer lag: la diferencia entre lo escrito y lo consumido; por qué apagar un servicio no pierde mensajes.
+- Consumer group, particiones y rebalanceo: por qué escalar a 2 instancias reparte particiones en vez de duplicar trabajo, y por qué no se puede escalar más que particiones.
+- `fromBeginning` / `auto.offset.reset=earliest`: qué pasa con un grupo nuevo y por qué hay que borrar el offset para repetir el replay.
+- Fan-out: cada grupo recibe su propia copia del mismo mensaje.
+- Perfiles de Compose: por qué un consumidor de demo no arranca por defecto.
 
 **Handoff para el incremento 6:**
 
-- Topic, base y efecto de loyalty.
-- Cómo se resetea para repetir el replay.
-- Comandos de los escenarios 3–5 y resultados observados.
-- Limitaciones que quedan para el cierre.
+- **Topic, base y efecto de loyalty:** `activation.events` → `ActivationCompleted` → 100 puntos en `loyalty.points_awards` (una fila por activación), grupo `loyalty-svc`, base `loyalty`.
+- **Idempotencia:** índice único `activationId_unique` (una activación, un premio). **No** hay `processed_events` en loyalty, igual que en CRM.
+- **Perfil de Compose:** `docker compose --profile loyalty up -d loyalty-service`. El `up` normal no lo levanta.
+- **Reset del replay:** parar el servicio, `dropDatabase()` de `loyalty` **y** borrar el grupo `loyalty-svc` (los offsets). Con solo uno de los dos, el replay no arranca desde el principio.
+- **Comandos de los escenarios 3–5:** están en el README, sección "Escenarios 3–5 (guion de la demo)". Los tres fueron ejecutados y observados el 2026-12-02 (lag 3 → 0 con 3 emails; 2 consumidores de billing con las 6 particiones repartidas y 3 activaciones `ACTIVE` sin cuentas duplicadas; replay del historial con 87 premios para 87 activaciones).
+- **Limitaciones que quedan:** no hay HTTP ni UI para loyalty ni para el CRM; `points_awards` no tiene TTL; el total por cliente es una agregación, no un contador materializado; el replay depende de un grupo/base sin estado previo; el estado general del README (arquitectura, límites, roadmap) todavía no menciona ni a CRM ni a loyalty.
+- **Pendiente para el cierre (ajeno al incremento 5):** `pnpm crm:probe` ya no entra en su timeout por defecto de 120 s porque el historial tiene 29 mensajes envenenados que cada replay reintenta con ~7 s de backoff (ver la verificación de arriba). Dos salidas posibles: subir el `CRM_PROBE_TIMEOUT_MS` por defecto o hacer que el probe no deje un poison nuevo en el topic en cada corrida. No se tocó `scripts/crm-probe.mjs` porque es del incremento 4.
+- **Lo que falta para cerrar la fase:** `pnpm phase3:probe` (no existe todavía), actualizar el estado/arquitectura/límites del README y de `AGENTS.md`, y dejar el plan con estado "completa".
 
 ### 6. Cierre de Fase 3
 
@@ -632,17 +677,19 @@ Cada incremento se trabaja en una sesión distinta:
 
 ## Handoff
 
-- **Estado del repo:** Fase 1 + Fase 2 completas y verificadas; Fase 3 con los **incrementos 1, 2, 3 y 4 completos** (idempotencia en billing, provisioning y `activation-api`; reintentos con backoff y DLQ en los cuatro consumidores; `crm-analytics-service` con el log de eventos). Incrementos 5–6 solo en plan.
+- **Estado del repo:** Fase 1 + Fase 2 completas y verificadas; Fase 3 con los **incrementos 1, 2, 3, 4 y 5 completos** (idempotencia en billing, provisioning y `activation-api`; reintentos con backoff y DLQ en los cuatro consumidores; `crm-analytics-service` con el log de eventos; `loyalty-service` con perfil de Compose propio y los escenarios 3–5 documentados). Incremento 6 solo en plan.
 - **Línea base:** `docker compose up -d --build`, `pnpm smoke`, `pnpm ws:probe`, `pnpm idempotency:probe`, `pnpm dlq:probe` y `pnpm crm:probe` verdes; UI en <http://localhost:5173>, Kafka UI en <http://localhost:8080>, Mailpit en <http://localhost:8025>.
 - **Nuevo en el incremento 1:** `libs/kafka-toolkit` (`processed_events`, `runOnce` transaccional, `hasProcessed`, `KafkaToolkitModule`), wiring en billing y provisioning, `pnpm idempotency:probe`, 5 tests unitarios en la librería, `@poc/kafka-toolkit` en el `Dockerfile` y en los manifiestos de los workspaces.
 - **Nuevo en el incremento 2:** `activation-api` usa el mismo toolkit: `activation_api.processed_events`, `runOnce` envolviendo el efecto de la saga (`activations` con `{ session }`) y publicación de snapshots + resultado después del commit. `pnpm idempotency:probe` pasa a 8 escenarios (4 de billing/provisioning + 4 del agregador: resultados felices, fallo, `BillingAccountCancelled` y resultado tardío) y verifica también los índices en `activation_api`.
 - **Nuevo en el incremento 3:** `retry.ts` y `dlq.ts` puros + `DlqPublisherService` + `KafkaConsumerGuard` en `@poc/kafka-toolkit` (17 tests); los cuatro consumidores envuelven su handler con el guard; la notificación retoma `PENDING`/`FAILED` y relanza el fallo de envío; `pnpm dlq:probe` con 4 escenarios. La DLQ conserva key/value/headers y agrega `x-dlq-*`; un mensaje en la DLQ no queda en `processed_events`.
 - **Nuevo en el incremento 4:** `apps/crm-analytics-service` (sin HTTP, sin productores) consume los 4 topics de negocio con el grupo `crm-analytics-svc` y `fromBeginning: true`, y escribe una fila por evento en `crm_analytics.event_log`. Su idempotencia es **solo** el índice único `eventId_unique` (sin `processed_events`): el duplicado se descarta con `isDuplicateKey`. Traza por `correlationId` ordenada por `occurredAt`/`receivedAt`. `pnpm crm:probe` con 6 escenarios (índices, feliz, fallido, traza, replay sin duplicar ni publicar, fallo técnico a DLQ y grupo en Kafka).
-- **Limitaciones que siguen:** no existe `loyalty` ni los escenarios 3–5; un crash entre commit y publish pierde el resultado (outbox, Fase 4); si la publicación a la DLQ falla, el consumidor se detiene sin confirmar el offset hasta reiniciar; el reproceso desde la DLQ es manual; `event_log` no tiene TTL; CRM no registra las DLQ y el orden entre topics es por relojes, no por Kafka.
+- **Nuevo en el incremento 5:** `apps/loyalty-service` (sin HTTP, sin productores) consume `activation.events` con el grupo `loyalty-svc` y `fromBeginning: true`, y otorga 100 puntos por cada `ActivationCompleted` en `loyalty.points_awards`. Su idempotencia es **solo** el índice único `activationId_unique` (sin `processed_events`): una activación, un premio, aunque el mensaje se reentregue o se reprocese el historial. Vive en el **perfil de Compose `loyalty`**: el `up` normal no lo levanta. El README suma la sección "Escenarios 3–5 (guion de la demo)" con los comandos, qué observar y cómo limpiar/resetear; los tres escenarios se ejecutaron y observaron (lag 3 → 0 con 3 emails; 2 consumidores de billing con las 6 particiones repartidas y 3 activaciones `ACTIVE` sin cuentas duplicadas; replay del historial con 87 premios para 87 activaciones).
+- **Limitaciones que siguen:** un crash entre commit y publish pierde el resultado (outbox, Fase 4); si la publicación a la DLQ falla, el consumidor se detiene sin confirmar el offset hasta reiniciar; el reproceso desde la DLQ es manual; `event_log` no tiene TTL; CRM no registra las DLQ y el orden entre topics es por relojes, no por Kafka; `points_awards` no tiene TTL y el total por cliente es una agregación, no un contador materializado; el replay de loyalty depende de un grupo/base sin estado previo; no hay HTTP ni UI para CRM ni para loyalty; **`pnpm crm:probe` ya no entra en su timeout por defecto de 120 s** (el historial acumuló 29 mensajes envenenados que cada replay reintenta con ~7 s de backoff: hay que correrlo con `CRM_PROBE_TIMEOUT_MS=420000` hasta que el cierre de fase lo resuelva).
 - **Cómo probar el duplicado:** `pnpm idempotency:probe` reenvía el mismo sobre con el mismo `eventId` y compara topics, Mongo y offsets. Manual: `docker compose exec mongo mongosh` sobre `billing.processed_events`, `provisioning.processed_events` y `activation_api.processed_events`, y `docker compose logs activation-api | Select-String descartado`.
 - **Cómo probar la DLQ:** `pnpm dlq:probe` inyecta fallos técnicos reproducibles y verifica reintentos, `<topic>.dlq`, headers, offsets y reproceso. Manual: `docker compose logs -f billing-service provisioning-service activation-api notification-service | Select-String "KafkaConsumerGuard"` y Kafka UI.
 - **Cómo probar CRM:** `pnpm crm:probe` (desde la raíz: detiene y vuelve a levantar el container). Manual: `docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('crm_analytics').event_log.find({correlationId:'<id>'}).sort({occurredAt:1,receivedAt:1}).pretty()"` y `docker compose logs crm-analytics-service | Select-String "Evento duplicado descartado"`.
-- **Próximo paso:** incremento 5 — `loyalty-service` con perfil de Compose propio, que lee `activation.events` desde el inicio y otorga puntos por cada `ActivationCompleted`.
+- **Cómo probar loyalty y los escenarios 3–5:** el README, sección "Escenarios 3–5 (guion de la demo)". Manual: `docker compose --profile loyalty up -d loyalty-service`, `docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('loyalty').points_awards.find().sort({awardedAt:1}).pretty()"` y `docker compose logs loyalty-service | Select-String "Puntos otorgados"`.
+- **Próximo paso:** incremento 6 — cierre de Fase 3: `pnpm phase3:probe` (duplicados + DLQ repetibles), README y `AGENTS.md` con el estado final (arquitectura con CRM y loyalty, límites, roadmap) y el plan con estado "completa".
 - **Mantenimiento del plan:** cada sesión actualiza la sección de su incremento con lo implementado, las decisiones tomadas y el DoD verificado; luego actualiza este handoff y `AGENTS.md`.
 
 ## Referencias
