@@ -1,7 +1,7 @@
 {
   "name": "@poc/kafka-toolkit",
   "version": "0.1.0",
-  "description": "Lógica común de consumidores Kafka: idempotencia por eventId sobre MongoDB",
+  "description": "Lógica común de consumidores Kafka: idempotencia por eventId sobre MongoDB, reintentos con backoff y DLQ",
   "private": true,
   "files": [
     "dist"
@@ -25,6 +25,7 @@
     "@nestjs/common": "^12.0.1",
     "@nestjs/config": "^12.0.1",
     "@nestjs/mongoose": "^12.0.0",
+    "kafkajs": "^2.2.4",
     "mongoose": "^9.11.2",
     "reflect-metadata": "^0.2.2"
   },
