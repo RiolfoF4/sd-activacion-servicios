@@ -103,6 +103,29 @@ async function waitUntil(predicate, timeoutMs, label) {
   fail(`timeout esperando ${label}`);
 }
 
+// Igual que waitUntil, pero el error lleva el diagnóstico de `describe`:
+// sirve para esperas cuyo resultado depende de un estado que hay que
+// explicar (por ejemplo, qué particiones quedaron atrás).
+async function waitUntilOrFail(
+  predicate,
+  timeoutMs,
+  label,
+  describe,
+  pollMs = POLL_MS,
+) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const value = await predicate();
+    if (value) return value;
+    await sleep(pollMs);
+  }
+
+  fail(
+    `timeout esperando ${label}`,
+    describe === undefined ? undefined : await describe(),
+  );
+}
+
 // -----------------------------------------------------------------------------
 // API
 // -----------------------------------------------------------------------------
@@ -253,6 +276,89 @@ async function topicEndOffsets(topic) {
   return offsets.map((o) => ({ partition: o.partition, end: Number(o.high) }));
 }
 
+// -----------------------------------------------------------------------------
+// Kafka: estado del grupo crm-analytics-svc
+// -----------------------------------------------------------------------------
+
+// Offsets CONFIRMADOS del grupo (lo que el coordinador guarda, no la posición
+// actual del consumidor). Devuelve [] si el grupo todavía no existe o si el
+// coordinador falla: pasa justo después de un reset.
+async function groupCommittedOffsets() {
+  try {
+    return await admin.fetchOffsets({
+      groupId: GROUP,
+      topics: BUSINESS_TOPICS,
+    });
+  } catch {
+    return [];
+  }
+}
+
+// Estado del grupo: 'Stable' (con miembros), 'Empty', 'Dead' o 'inexistente'.
+// Ojo: listGroups() no devuelve el estado, hay que usar describeGroups().
+async function groupState() {
+  try {
+    const { groups } = await admin.describeGroups([GROUP]);
+    return groups[0]?.state ?? 'inexistente';
+  } catch {
+    return 'inexistente';
+  }
+}
+
+// Líneas de "duplicado descartado" en el log del contenedor de CRM.
+function countDiscardedLogs() {
+  const logs = dockerCompose('logs', '--no-color', 'crm-analytics-service');
+  return logs.split('\n').filter((line) =>
+    line.includes('Evento duplicado descartado'),
+  ).length;
+}
+
+// Resetea el grupo a `earliest` y VERIFICA que el reset se aplicó.
+//
+// El reset de offsets exige que el grupo no tenga miembros activos, así que
+// primero se espera a que se vacíe. El reset se hace con la API de admin de
+// kafkajs (lanza si el grupo sigue activo) y después se comprueba que los
+// offsets confirmados quedaron en el inicio del topic.
+//
+// La verificación es lo importante: sin ella, un reset que no se aplicó
+// pasaría en silencio, el "replay" no sería un replay y el probe no se
+// enteraría hasta el final (cuando el log no muestre descartes).
+async function resetGroupToEarliest(topic) {
+  await waitUntil(
+    async () => {
+      const state = await groupState();
+      return state === 'Empty' || state === 'Dead' || state === 'inexistente';
+    },
+    30_000,
+    `que el grupo ${GROUP} quede sin miembros activos`,
+  );
+
+  // Reset + verificación en el mismo ciclo: si el reset no quedara aplicado,
+  // se vuelve a hacer en lugar de esperar en vano.
+  await waitUntil(
+    async () => {
+      try {
+        await admin.resetOffsets({ groupId: GROUP, topic, earliest: true });
+      } catch {
+        // El grupo todavía tiene miembros: reintentar.
+        return false;
+      }
+
+      const entries = await groupCommittedOffsets();
+      const entry = entries.find((e) => e.topic === topic);
+      if (!entry) return false;
+
+      const low = await admin.fetchTopicOffsets(topic);
+      return entry.partitions.every((p) => {
+        const l = low.find((x) => x.partition === p.partition);
+        return l !== undefined && Number(p.offset) <= Number(l.low);
+      });
+    },
+    30_000,
+    `que ${GROUP} quede reseteado al inicio de ${topic}`,
+  );
+}
+
 async function publish(topic, key, envelope) {
   const [metadata] = await producer.send({
     topic,
@@ -294,6 +400,19 @@ async function traceOf(activationId) {
 
 async function countByEventId(eventId) {
   return eventLog().countDocuments({ eventId });
+}
+
+// Cuántas veces aparece cada eventId en el log completo.
+async function eventIdCounts() {
+  const rows = await eventLog()
+    .find({}, { projection: { eventId: 1 } })
+    .toArray();
+
+  const counts = new Map();
+  for (const row of rows) {
+    counts.set(row.eventId, (counts.get(row.eventId) ?? 0) + 1);
+  }
+  return counts;
 }
 
 // Cada eventId del log tiene que estar una sola vez. Un replay que duplicara
@@ -521,10 +640,17 @@ async function probeTraceByCorrelationId(happy) {
 }
 
 // Replay: reset de offsets a `earliest` y se vuelve a levantar el servicio.
-// Se relee todo el historial: event_log no debe crecer (índice único).
+// Se relee todo el historial: event_log no debe duplicar nada (índice único).
+//
+// El orden importa: primero se resetea y SE VERIFICA el reset, después se
+// levanta el servicio y se ESPERA a que termine de reprocesar (lag 0 + logs
+// de descarte) antes de medir nada. Medir antes de que termine sería una
+// carrera: el log todavía no tendría los descartes y el conteo de documentos
+// todavía no se habría estabilizado.
 async function probeReplayDoesNotDuplicate() {
   const before = {
     total: await eventLog().countDocuments(),
+    counts: await eventIdCounts(),
     offsets: await Promise.all(
       BUSINESS_TOPICS.map(async (topic) => ({
         topic,
@@ -533,70 +659,126 @@ async function probeReplayDoesNotDuplicate() {
     ),
   };
 
+  // Cuántos mensajes hay en los topics: si es 0, el replay no tiene nada que
+  // releer (stack recién creado, sin historial).
+  const mensajes = before.offsets.reduce(
+    (sum, t) => sum + t.offsets.reduce((s, p) => s + p.end, 0),
+    0,
+  );
+
+  // Si había algo registrado, el replay tiene que producir descartes: cada
+  // mensaje del historial vuelve a pasar por el índice único.
+  const esperaDescartes = mensajes > 0 && before.counts.size > 0;
+
+  // El log del container acumula entre corridas (el container no se recrea),
+  // así que lo que cuenta es el delta: cuántos descartes escribió ESTE replay.
+  const discardedBefore = countDiscardedLogs();
+
   console.log(
-    `[crm-probe] reiniciando el servicio de CRM con los offsets reseteados a earliest (${before.total} documentos en event_log)`,
+    `[crm-probe] reiniciando el servicio de CRM con los offsets reseteados a earliest (${before.total} documentos en event_log, ${mensajes} mensajes en los topics)`,
   );
 
   dockerCompose('stop', 'crm-analytics-service');
 
-  // El reset de offsets exige que el grupo no tenga miembros activos.
   for (const topic of BUSINESS_TOPICS) {
-    await waitUntil(
-      () => {
-        try {
-          kafkaConsumerGroups(
-            '--group',
-            GROUP,
-            '--topic',
-            topic,
-            '--reset-offsets',
-            '--to-earliest',
-            '--execute',
-          );
-          return true;
-        } catch {
-          // Todavía hay miembros activos: reintentar.
-          return false;
-        }
-      },
-      30_000,
-      `reset de offsets de ${GROUP} en ${topic}`,
-    );
+    await resetGroupToEarliest(topic);
   }
 
   dockerCompose('start', 'crm-analytics-service');
 
-  // El grupo vuelve a consumir desde el inicio: sus offsets confirmados
-  // tienen que volver a alcanzar el log-end-offset de cada partición.
-  await waitUntil(
+  // El replay termina cuando el grupo vuelve a alcanzar el log-end-offset de
+  // cada partición (lag 0). Eso ya garantiza que todos los mensajes del
+  // historial fueron procesados: el log del descarte se escribe antes del
+  // commit del offset.
+  const replay = await waitUntilOrFail(
     async () => {
-      const entries = await admin.fetchOffsets({
-        groupId: GROUP,
-        topics: BUSINESS_TOPICS,
-      });
+      const entries = await groupCommittedOffsets();
 
-      return BUSINESS_TOPICS.every((topic) => {
-        const end = before.offsets.find((o) => o.topic === topic)?.offsets ?? [];
+      const behind = BUSINESS_TOPICS.flatMap((topic) => {
+        const end =
+          before.offsets.find((o) => o.topic === topic)?.offsets ?? [];
         const entry = entries.find((e) => e.topic === topic);
-        if (!entry) return false;
 
-        return end.every((partition) => {
-          const committed = entry.partitions.find(
-            (p) => p.partition === partition.partition,
-          );
-          return (
-            committed !== undefined &&
-            Number(committed.offset) >= partition.end
-          );
-        });
+        return end
+          .filter((partition) => {
+            const committed = entry?.partitions.find(
+              (p) => p.partition === partition.partition,
+            );
+            return (
+              committed === undefined ||
+              Number(committed.offset) < partition.end
+            );
+          })
+          .map((partition) => {
+            const committed = entry?.partitions.find(
+              (p) => p.partition === partition.partition,
+            );
+            return {
+              topic,
+              particion: partition.partition,
+              logEndOffset: partition.end,
+              offsetConfirmado: committed?.offset ?? 'sin offset',
+            };
+          });
       });
+
+      if (behind.length > 0) return undefined;
+
+      // Segunda señal: el servicio registró los descartes por duplicado. Es
+      // parte de la espera, no un assert: el assert duro es el invariante del
+      // log de abajo.
+      const discarded = countDiscardedLogs();
+      if (esperaDescartes && discarded === 0) return undefined;
+
+      return { discarded };
     },
     TIMEOUT_MS,
-    `que ${GROUP} vuelva a consumir todo el historial`,
+    `que ${GROUP} termine el replay del historial`,
+    async () => {
+      const entries = await groupCommittedOffsets();
+
+      return {
+        estadoDelGrupo: await groupState(),
+        particionesSinAlcanzar: BUSINESS_TOPICS.flatMap((topic) => {
+          const end =
+            before.offsets.find((o) => o.topic === topic)?.offsets ?? [];
+          const entry = entries.find((e) => e.topic === topic);
+
+          return end
+            .map((partition) => {
+              const committed = entry?.partitions.find(
+                (p) => p.partition === partition.partition,
+              );
+              return {
+                topic,
+                particion: partition.partition,
+                logEndOffset: partition.end,
+                offsetConfirmado: committed?.offset ?? 'sin offset',
+              };
+            })
+            .filter(
+              (p) =>
+                p.offsetConfirmado === 'sin offset' ||
+                Number(p.offsetConfirmado) < p.logEndOffset,
+            );
+        }),
+        offsetsConfirmados: entries.map((entry) => ({
+          topic: entry.topic,
+          partitions: entry.partitions.map((p) => ({
+            partition: p.partition,
+            offset: p.offset,
+          })),
+        })),
+        descartadosEnElLog: countDiscardedLogs(),
+        documentosEnEventLog: await eventLog().countDocuments(),
+      };
+    },
+    1000,
   );
 
   const after = {
     total: await eventLog().countDocuments(),
+    counts: await eventIdCounts(),
     offsets: await Promise.all(
       BUSINESS_TOPICS.map(async (topic) => ({
         topic,
@@ -605,13 +787,74 @@ async function probeReplayDoesNotDuplicate() {
     ),
   };
 
+  // ASSERT DURO: el replay no duplicó nada y no perdió nada.
+  const duplicados = [...after.counts.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([eventId, count]) => ({ eventId, count }));
+
   check(
-    after.total === before.total,
+    duplicados.length === 0,
     'el replay duplicó entradas en event_log',
-    { antes: before.total, despues: after.total },
+    duplicados.slice(0, 5),
+  );
+
+  const perdidos = [...before.counts.keys()].filter(
+    (eventId) => !after.counts.has(eventId),
+  );
+
+  check(
+    perdidos.length === 0,
+    'el replay perdió eventos que ya estaban en event_log',
+    perdidos.slice(0, 5),
+  );
+
+  const repetidos = [...before.counts.keys()].filter(
+    (eventId) => after.counts.get(eventId) !== 1,
+  );
+
+  check(
+    repetidos.length === 0,
+    'el replay dejó eventos que ya estaban con una cantidad distinta de copias',
+    repetidos.slice(0, 5),
   );
 
   await assertNoDuplicateEventIds();
+
+  // Si la colección creció, tiene que ser por eventos publicados durante la
+  // ventana del replay (el servicio estuvo detenido un momento). Un evento del
+  // historial que se registrara ahora sí sería un bug.
+  const logEndPorTopic = new Map(
+    before.offsets.map((t) => [
+      t.topic,
+      new Map(t.offsets.map((p) => [p.partition, p.end])),
+    ]),
+  );
+
+  const nuevos = [...after.counts.keys()].filter(
+    (eventId) => !before.counts.has(eventId),
+  );
+
+  const inesperados = [];
+  for (const eventId of nuevos) {
+    const doc = await eventLog().findOne({ eventId });
+    const high = logEndPorTopic.get(doc?.topic)?.get(doc?.partition);
+
+    if (high === undefined || Number(doc?.offset) < high) {
+      inesperados.push({
+        eventId,
+        topic: doc?.topic,
+        partition: doc?.partition,
+        offset: doc?.offset,
+        logEndOffsetAlReiniciar: high,
+      });
+    }
+  }
+
+  check(
+    inesperados.length === 0,
+    'el replay registró eventos que no son del historial ya leído',
+    inesperados.slice(0, 5),
+  );
 
   // CRM no publica: durante el replay los topics de negocio no crecen.
   const grew = [];
@@ -633,21 +876,11 @@ async function probeReplayDoesNotDuplicate() {
     grew,
   );
 
-  // El log del servicio muestra los descartes por duplicado.
-  const logs = dockerCompose('logs', '--no-color', 'crm-analytics-service');
-  const discarded = logs.split('\n').filter((line) =>
-    line.includes('Evento duplicado descartado'),
-  ).length;
-  check(
-    discarded > 0,
-    'el replay no dejó rastros de "Evento duplicado descartado" en el log del servicio',
-    { descartados: discarded },
-  );
-
   return {
     documentosAntes: before.total,
     documentosDespues: after.total,
-    duplicadosDescartados: discarded,
+    eventosNuevosDuranteElReplay: nuevos.length,
+    duplicadosDescartados: replay.discarded - discardedBefore,
     topicsSinCambios: grew.length === 0,
   };
 }
@@ -779,15 +1012,15 @@ async function probeConsumerGroup() {
     `el grupo ${GROUP} no aparece en Kafka`,
     groups.map((g) => g.groupId),
   );
+  // Filas del grupo en la salida de kafka-consumer-groups.sh: el grupo, el
+  // topic, la partición, el offset actual, el log-end-offset y el lag.
+  const groupRows = () =>
+    kafkaConsumerGroups('--group', GROUP, '--describe')
+      .split('\n')
+      .map((line) => line.trim().split(/\s+/))
+      .filter((parts) => parts[0] === GROUP);
 
-  const described = kafkaConsumerGroups('--group', GROUP, '--describe');
-
-  // La salida tiene una línea vacía al principio y una de cabecera: solo
-  // interesan las filas del grupo.
-  const rows = described
-    .split('\n')
-    .map((line) => line.trim().split(/\s+/))
-    .filter((parts) => parts[0] === GROUP);
+  const rows = groupRows();
 
   // Las subscribed topics del grupo: los 4 de negocio y ninguna DLQ.
   const uniqueSubscribed = [...new Set(rows.map((parts) => parts[1]))];
@@ -806,17 +1039,30 @@ async function probeConsumerGroup() {
     dlqSubscribed,
   );
 
-  // Lag 0 en todas las particiones.
-  const withLag = rows.filter((parts) => Number(parts[5]) !== 0);
-  check(
-    withLag.length === 0,
-    `el grupo ${GROUP} tiene lag sin catching up`,
-    withLag.map((parts) => ({ topic: parts[1], partition: parts[2], lag: parts[5] })),
+  // Lag 0 en todas las particiones. Se ESPERA: el offset confirmado puede
+  // tardar un poco más que el procesamiento (kafkajs confirma por lotes).
+  await waitUntilOrFail(
+    () => {
+      const current = groupRows();
+      return current.length > 0 && current.every((parts) => Number(parts[5]) === 0);
+    },
+    30_000,
+    `que el grupo ${GROUP} tenga lag 0`,
+    () => ({
+      filas: groupRows().map((parts) => ({
+        topic: parts[1],
+        partition: parts[2],
+        currentOffset: parts[3],
+        logEndOffset: parts[4],
+        lag: parts[5],
+      })),
+    }),
+    1000,
   );
 
   return {
     groupId: GROUP,
-    state: group.state,
+    state: await groupState(),
     subscribed: uniqueSubscribed,
     particiones: rows.length,
     lag: 0,
