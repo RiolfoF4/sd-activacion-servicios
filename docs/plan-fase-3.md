@@ -1,9 +1,9 @@
 # Plan de Fase 3 — Robusta
 
-**Estado:** plan completo — implementación no iniciada
+**Estado:** incremento 1 completo — incrementos 2–6 en plan
 **Fase:** 3
 **Línea base:** Fase 2 completa y verificada (2026-12-01); `pnpm smoke` y `pnpm ws:probe` verdes.
-**Próximo incremento:** 1 — Idempotencia en billing y provisioning.
+**Próximo incremento:** 2 — Idempotencia en `activation-api`.
 **Fuente de verdad:** este archivo. Cada sesión actualiza su sección, el handoff y `AGENTS.md`.
 
 ## Alcance
@@ -54,6 +54,8 @@ Cada incremento se trabaja en una sesión distinta:
 
 ### 1. Idempotencia en billing y provisioning
 
+**Estado:** completado (2026-12-02).
+
 **Objetivo:** que un evento reentregado no produzca un segundo efecto ni un segundo resultado. Hoy billing y provisioning se apoyan en `activationId` (upsert e índice único), pero no recuerdan qué `eventId` procesaron. En particular, un `ActivationRequested` duplicado con `simulateFailure=billing` o `simulateFailure=provisioning` vuelve a publicar el fallo.
 
 **Contexto mínimo:**
@@ -93,6 +95,38 @@ Cada incremento se trabaja en una sesión distinta:
 - ¿Se conservan los upserts por `activationId` tal cual?
 - ¿Se agregan tests unitarios de la lógica de idempotencia? (Recomendado si nace la librería.)
 
+**Decisiones tomadas (2026-12-02):**
+
+| Pregunta | Elección | Por qué |
+|---|---|---|
+| Lógica común | Nueva `libs/kafka-toolkit` | Reutilizable en los incrementos 2 y 3; una sola implementación y un solo test. |
+| Consistencia | Transacción de Mongo para registro + efecto | Todo o nada: si el efecto falla, el evento no queda marcado. El replica set `rs0` ya existía para esto. |
+| Fallos simulados | El registro se escribe igual, dentro de la misma transacción, aunque no haya documento de negocio | Sin cuenta/orden, el `eventId` es el único ancla posible. |
+| Detección | Insert contra el índice único `eventId`; duplicate key = descartar y confirmar el offset | No depende de una lectura previa y sobrevive a la carrera entre dos entregas simultáneas. |
+| Log del descarte | `eventId`, `eventType`, `topic`, `consumerGroup`, `partition`, `offset` | Permite rastrear la reentrega en Kafka UI y en los logs. |
+| Prueba del duplicado | `pnpm idempotency:probe` (KafkaJS + driver de Mongo) | Repetible, sin depender de la UI ni de pasos manuales. |
+| Tests | Test unitario del helper puro (`run-once.ts`) | La atomicidad real de Mongo la cubre el probe; el test fija la semántica duplicate/effect/error. |
+| Guardas existentes | Se conservan los upserts por `activationId` y las guardas por estado | Segunda defensa y evitan carreras entre eventos distintos de la misma activación. |
+| Tipos de evento | Solo se registran los que el servicio atiende | Billing ignora `ActivationCompleted`: se loguea y no se marca como procesado. |
+
+**Implementado:**
+
+- `libs/kafka-toolkit`: `processed_events` (índice único `eventId_unique`, TTL `processedAt_ttl` de 604800 s y `correlationId_lookup`), `runOnce` (insert + efecto en la misma sesión/transacción), `hasProcessed` (chequeo barato previo), `ProcessedEventsService` (envoltorio Nest con la conexión, el modelo y `KAFKA_GROUP_ID`) y `KafkaToolkitModule`. La lógica pura vive en `run-once.ts` y tiene spec propio.
+- Un duplicate key **del insert de idempotencia** descarta el evento y confirma el offset. Un duplicate key **del efecto de negocio** (por ejemplo, `ActivationRequested` y `ActivationFailed` de la misma activación en paralelo) no se traga: se reintenta la transacción hasta 5 veces, porque Mongo la aborta y en el reintento el documento ajeno ya está confirmado.
+- `billing-service`: los dos handlers pasan por `runOnce`; el `publish` ocurre después del commit. Si el efecto no tiene nada que publicar (cuenta ya creada, tombstone, cuenta ya cancelada), devuelve `null` y no publica. El `isDuplicateKey` local desapareció: la carrera la resuelve el reintento de `runOnce`.
+- `provisioning-service`: `hasProcessed` se consulta **antes** de la espera de 1–3 s para no repetir trabajo simulado; la espera queda fuera de la transacción; después, `runOnce` hace el upsert de la orden y publica tras el commit.
+- Los consumidores arman los metadatos desde `KafkaContext` (`topic`, `partition`, `offset`, `eventId`, `eventType`, `correlationId`, `customerId`).
+- `pnpm idempotency:probe` cubre los cuatro casos del DoD y verifica índices, documentos, offsets confirmados de los grupos y `cancelledAt`.
+
+**Verificación (2026-12-02):**
+
+- `pnpm --filter @poc/kafka-toolkit test` → 5 tests verdes.
+- Build y lint de `@poc/kafka-toolkit`, `@poc/billing-service` y `@poc/provisioning-service` → sin errores.
+- `pnpm smoke` y `pnpm ws:probe` → verdes con el código nuevo.
+- `pnpm idempotency:probe` → 4 escenarios verdes: camino feliz (1 cuenta, 1 orden, 1 resultado de cada uno), `simulateFailure=billing` (1 `BillingFailed`), `simulateFailure=provisioning` (1 `ProvisioningFailed`) y `ActivationFailed` duplicado (1 `BillingAccountCancelled`, `cancelledAt` sin cambios). En los cuatro, `processed_events` tiene exactamente un documento por `eventId`.
+- Mongo: `eventId_unique` (unique) y `processedAt_ttl` (`expireAfterSeconds: 604800`) presentes en `billing` y `provisioning`.
+- Logs: `billing-service` y `provisioning-service` registran los descartes con la palabra `descartado`.
+
 **Verificación / DoD:**
 
 - Reenviar el mismo `ActivationRequested` (mismo `eventId`) con `simulateFailure=billing` deja un solo `BillingFailed` en `billing.events`.
@@ -112,10 +146,13 @@ Cada incremento se trabaja en una sesión distinta:
 
 **Handoff para el incremento 2:**
 
-- Qué quedó implementado, dónde vive la lógica común y cómo se prueba un duplicado.
-- Qué limitaciones quedan (por ejemplo, publicación después del commit sin outbox).
-- Estado de `pnpm smoke`/`ws:probe` y colecciones nuevas.
-- Qué espera el agregador de este incremento.
+- **Qué quedó implementado:** `libs/kafka-toolkit` con `processed_events` por servicio, `runOnce` transaccional y `hasProcessed`. Billing y provisioning ya no repiten efecto ni publicación ante un `eventId` repetido, tampoco en los caminos de `simulateFailure`.
+- **Dónde vive la lógica común:** `libs/kafka-toolkit` (`run-once.ts` puro + `processed-events.service.ts` Nest + schema/módulo). Se importa como `@poc/kafka-toolkit`; el `Dockerfile` la compila antes que la app y `pnpm deploy` la incluye.
+- **Cómo se construye localmente:** `pnpm --filter @poc/contracts build && pnpm --filter @poc/kafka-toolkit build` antes de compilar o levantar billing/provisioning.
+- **Cómo se prueba un duplicado:** `pnpm idempotency:probe` (reenvía el mismo sobre con el mismo `eventId` a `activation.requested`/`activation.events` y compara topics, Mongo y offsets). La salida incluye los 4 escenarios y sus conteos.
+- **Limitación que queda:** la publicación ocurre después del commit y no hay outbox; un crash entre ambos pierde el resultado. La idempotencia evita duplicados, no pérdidas (Fase 4).
+- **Qué espera el agregador:** nada nuevo. `activation-api` sigue consumiendo `billing.events`, `provisioning.events` y `activation.events` igual que en Fase 2; el incremento 2 debe aplicarle el mismo `runOnce` para las reentregas de resultados.
+- **Estado de la verificación:** `pnpm smoke` y `pnpm ws:probe` verdes; `pnpm idempotency:probe` verde (4 escenarios); build/lint de las tres piezas sin errores; 5 tests unitarios en la librería.
 
 ### 2. Idempotencia en activation-api
 
@@ -455,17 +492,18 @@ Cada incremento se trabaja en una sesión distinta:
 - **Mensaje inválido:** un JSON malformado puede fallar antes del handler; la prueba de DLQ debe usar un fallo técnico reproducible.
 - **Sin UI para CRM/loyalty/DLQ:** la observación es Mongo, logs y Kafka UI.
 - **Una sola instancia de activation-api:** el WebSocket sigue sin adapter; el escalado del escenario 4 es solo de billing.
-- **Sin tests unitarios:** si la lógica común nace como librería, conviene agregarlos; si no, la verificación queda en `smoke`, `phase3:probe` y pruebas manuales.
+- **Sin tests de integración automatizados:** el helper de idempotencia tiene tests unitarios, pero la atomicidad real de Mongo, los offsets y los topics se verifican con `smoke`, `ws:probe` e `idempotency:probe`.
 - **Publicación sin outbox:** la idempotencia evita duplicados, no pérdidas por crash entre commit y publish.
 
 ## Handoff
 
-- **Estado del repo:** Fase 1 + Fase 2 completas y verificadas; este plan crea la Fase 3 pero no se implementó nada todavía.
-- **Línea base:** `docker compose up -d --build`, `pnpm smoke`, `pnpm ws:probe` verdes; UI en <http://localhost:5173>, Kafka UI en <http://localhost:8080>, Mailpit en <http://localhost:8025>.
-- **Limitaciones de Fase 2 que Fase 3 ataca:** sin `processed_events`, sin reintentos ni DLQ; una reentrega puede duplicar una entrada del historial; la notificación queda `FAILED` sin reintento si falla SMTP; no existe `crm-analytics`; los escenarios 3–5 no están armados.
-- **Cómo probar el duplicado:** rePublicar el mismo sobre con el mismo `eventId` (script o Kafka UI) y comparar efectos en Mongo/topics. El mecanismo definitivo se decide en el incremento 1.
+- **Estado del repo:** Fase 1 + Fase 2 completas y verificadas; Fase 3 con el **incremento 1 completo** (idempotencia en billing y provisioning). Incrementos 2–6 solo en plan.
+- **Línea base:** `docker compose up -d --build`, `pnpm smoke`, `pnpm ws:probe` e `pnpm idempotency:probe` verdes; UI en <http://localhost:5173>, Kafka UI en <http://localhost:8080>, Mailpit en <http://localhost:8025>.
+- **Nuevo en el incremento 1:** `libs/kafka-toolkit` (`processed_events`, `runOnce` transaccional, `hasProcessed`, `KafkaToolkitModule`), wiring en billing y provisioning, `pnpm idempotency:probe`, 5 tests unitarios en la librería, `@poc/kafka-toolkit` en el `Dockerfile` y en los manifiestos de los workspaces.
+- **Limitaciones de Fase 2 que Fase 3 ataca:** `activation-api` todavía no es idempotente por `eventId` (incremento 2), no hay reintentos ni DLQ (incremento 3), la notificación queda `FAILED` sin reintento si falla SMTP, no existe `crm-analytics` y los escenarios 3–5 no están armados.
+- **Cómo probar el duplicado:** `pnpm idempotency:probe` reenvía el mismo sobre con el mismo `eventId` y compara topics, Mongo y offsets. Manual: `docker compose exec mongo mongosh` sobre `billing.processed_events` / `provisioning.processed_events` y `docker compose logs billing-service | Select-String descartado`.
 - **Cómo probar la DLQ:** inyectar un fallo técnico reproducible en un consumidor y observar los reintentos y `<topic>.dlq`. El mecanismo definitivo se decide en el incremento 3.
-- **Próximo paso:** incremento 1 — Idempotencia en billing y provisioning. `AGENTS.md` ya referencia este plan; al cerrar el incremento, sumar allí lo aprendido.
+- **Próximo paso:** incremento 2 — Idempotencia en `activation-api`, reutilizando `@poc/kafka-toolkit` y agregando `processed_events` a la base `activation_api`.
 - **Mantenimiento del plan:** cada sesión actualiza la sección de su incremento con lo implementado, las decisiones tomadas y el DoD verificado; luego actualiza este handoff y `AGENTS.md`.
 
 ## Referencias

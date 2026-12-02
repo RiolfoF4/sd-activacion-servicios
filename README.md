@@ -2,7 +2,7 @@
 
 POC de Sistemas Distribuidos: contratar un plan se resuelve publicando un evento en Kafka, sin que ningún servicio llame a otro. La UI muestra el avance en vivo y la compensación cuando algo falla.
 
-**Estado:** Fase 1 y Fase 2 completas. La arquitectura completa está en [`docs/TP8_POC_Activacion_de_Servicios_con_Kafka.md`](docs/TP8_POC_Activacion_de_Servicios_con_Kafka.md).
+**Estado:** Fase 1 y Fase 2 completas; Fase 3 en curso (incremento 1: idempotencia en billing y provisioning). La arquitectura completa está en [`docs/TP8_POC_Activacion_de_Servicios_con_Kafka.md`](docs/TP8_POC_Activacion_de_Servicios_con_Kafka.md).
 
 ## Arranque
 
@@ -28,6 +28,7 @@ Mongo escucha en `localhost:27017` y Kafka en `localhost:9092` (solo desde el ho
 pnpm install
 pnpm smoke        # aceptación: UI, camino feliz y fallo con compensación
 pnpm ws:probe     # CORS y snapshots por WebSocket
+pnpm idempotency:probe  # duplicados por eventId: topics, Mongo y offsets
 ```
 
 `pnpm smoke` exige que `http://localhost:5173` sirva el bundle compilado, que el camino feliz termine `ACTIVE` con su email de bienvenida y que `simulateFailure=provisioning` termine `FAILED` con `BillingAccountCancelled` y su email de error, buscando ambos en Mailpit.
@@ -77,10 +78,11 @@ Todos con 3 particiones, retención de 7 días y clave `customerId`. Los tipos y
 
 ## Desarrollo local
 
-`@poc/contracts` resuelve a `dist/`, así que hay que compilarlo antes de levantar cualquier app.
+`@poc/contracts` y `@poc/kafka-toolkit` resuelven a `dist/`, así que hay que compilarlos antes de levantar cualquier app.
 
 ```bash
 pnpm --filter @poc/contracts build
+pnpm --filter @poc/kafka-toolkit build
 docker compose up -d kafka kafka-init mongo mongo-init kafka-ui mailpit
 
 pnpm --filter @poc/activation-api start:dev     # copiar su .env.example a .env
@@ -109,7 +111,8 @@ Cada app lee `KAFKA_BROKERS`, `KAFKA_CLIENT_ID`, `KAFKA_GROUP_ID` y `MONGO_URI`;
 
 ## Límites
 
-- Sin `processed_events`, reintentos ni DLQ (Fase 3): una reentrega puede duplicar una entrada del historial, pero no cuentas ni emails.
+- Billing y provisioning son idempotentes por `eventId` (`processed_events` + transacción); el agregador `activation-api` todavía no lo es (incremento 2), así que una reentrega puede duplicar una entrada del historial.
+- Sin reintentos ni DLQ (incremento 3): un fallo técnico no se reintenta y no hay `<topic>.dlq`.
 - Si falla SMTP o la publicación de `BillingAccountCancelled`, no hay reintento.
 - La UI solo lista las activaciones creadas en ese navegador (no hay endpoint de listado).
 - Sin autenticación ni alta disponibilidad.
