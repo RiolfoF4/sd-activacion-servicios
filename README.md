@@ -33,6 +33,152 @@ pnpm idempotency:probe  # duplicados por eventId: topics, Mongo y offsets
 
 `pnpm smoke` exige que `http://localhost:5173` sirva el bundle compilado, que el camino feliz termine `ACTIVE` con su email de bienvenida y que `simulateFailure=provisioning` termine `FAILED` con `BillingAccountCancelled` y su email de error, buscando ambos en Mailpit.
 
+## Escenarios 3–5 (guion de la demo)
+
+Estos tres escenarios son **operativos**: se ejecutan a mano sobre el stack ya
+levantado (`docker compose up -d --build`) y muestran las propiedades de Kafka
+más allá del camino feliz. Cada uno termina con su comando de limpieza.
+
+Para ver el lag o el reparto de particiones desde la línea de comandos (son los
+mismos datos que muestra Kafka UI en **Consumers → \<grupo>**):
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --describe --group <grupo>
+```
+
+### Escenario 3 — servicio caído (lag)
+
+Kafka no pierde mensajes: si un consumidor está apagado, los eventos quedan en
+el topic y el grupo acumula *lag* hasta que vuelve.
+
+```bash
+# 1. Apagar el consumidor de email
+docker compose stop notification-service
+
+# 2. Crear 3 activaciones (una por cliente)
+curl -s -X POST http://localhost:3000/activations -H "Content-Type: application/json" -d '{"customerId":"demo-cliente-1","planId":"FLOW-FULL"}'
+curl -s -X POST http://localhost:3000/activations -H "Content-Type: application/json" -d '{"customerId":"demo-cliente-2","planId":"FLOW-FULL"}'
+curl -s -X POST http://localhost:3000/activations -H "Content-Type: application/json" -d '{"customerId":"demo-cliente-3","planId":"FLOW-FULL"}'
+
+# 3. Ver el lag acumulado del grupo notification-svc
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --describe --group notification-svc
+
+# 4. Encender notification: procesa lo pendiente
+docker compose start notification-service
+```
+
+**Qué se observa**
+
+- Con notification apagado, el grupo `notification-svc` aparece **sin miembros
+  activos** y con `LAG` 1 en cada una de las 3 particiones de
+  `activation.events` (3 en total). Ese es el lag en Kafka UI → Consumers →
+  `notification-svc`. Los tres `customerId` del ejemplo caen en particiones
+  distintas (la partición sale de un hash de la key), así que el lag se ve
+  repartido y no todo en una sola partición.
+- Al volver a levantarlo, el lag baja a 0 y llegan **3 emails, uno por
+  activación y sin duplicados** (Mailpit: <http://localhost:8025>; el
+  destinatario de cada uno es `<customerId>@demo.local`).
+
+**Limpieza**: `docker compose start notification-service` (ya quedó arriba). No
+deja estado pendiente: las 3 activaciones y sus emails se quedan y sirven de
+historial para el escenario 5.
+
+### Escenario 4 — escalado horizontal de billing
+
+Un *consumer group* reparte las particiones entre sus miembros: cada partición
+la consume **un solo** miembro, y por eso se conserva el orden de los mensajes
+de un mismo cliente (la key es el `customerId`).
+
+```bash
+# 1. Escalar billing a 2 instancias
+docker compose up -d --scale billing-service=2
+
+# 2. Ver los 2 consumidores y cuántas particiones tiene cada uno
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --describe --group billing-svc --members
+
+# 3. Crear 3 activaciones con 3 clientes distintos
+curl -s -X POST http://localhost:3000/activations -H "Content-Type: application/json" -d '{"customerId":"demo-esc4-1","planId":"FLOW-FULL"}'
+curl -s -X POST http://localhost:3000/activations -H "Content-Type: application/json" -d '{"customerId":"demo-esc4-2","planId":"FLOW-FULL"}'
+curl -s -X POST http://localhost:3000/activations -H "Content-Type: application/json" -d '{"customerId":"demo-esc4-3","planId":"FLOW-FULL"}'
+
+# 4. Volver a 1 instancia
+docker compose up -d --scale billing-service=1
+```
+
+**Qué se observa**
+
+- `billing-svc` muestra **2 miembros** y las 6 particiones que consume
+  (`activation.requested` + `activation.events`, 3 cada una) repartidas entre
+  los dos. En Kafka UI se ve lo mismo en Consumers → `billing-svc`.
+- Las 3 activaciones terminan `ACTIVE` (GET `/activations/:id`) con el historial
+  completo `ActivationRequested > BillingAccountCreated > ProvisioningCompleted > ActivationCompleted`.
+- Los tres `customerId` del ejemplo caen en particiones distintas de
+  `activation.requested`, así que los 2 consumidores reparten el trabajo de
+  verdad (cada partición la toma uno solo).
+- No hay cuentas duplicadas: cada `activationId` tiene **1** documento en
+  `billing.billing_accounts`.
+- Al volver a 1 instancia, el único consumidor recupera las 6 particiones.
+
+**Limpieza**: `docker compose up -d --scale billing-service=1`.
+
+### Escenario 5 — un consumidor nuevo que lee todo el historial (`loyalty`)
+
+`loyalty-service` es un consumidor de demo que otorga **100 puntos** por cada
+`ActivationCompleted`. Tiene su propio grupo (`loyalty-svc`) y su propia base
+(`loyalty`), y **no** arranca con el `docker compose up` normal: vive en el
+perfil de Compose `loyalty`.
+
+```bash
+# 1. Levantar el perfil. La primera vez procesa TODO el historial de activation.events
+docker compose --profile loyalty up -d loyalty-service
+
+# 2. Ver los puntos otorgados (una fila por activación completada)
+docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('loyalty').points_awards.find().sort({awardedAt:1}).limit(10).pretty()"
+
+# 3. Ver el log del servicio
+docker compose logs -f loyalty-service
+```
+
+**Qué se observa**
+
+- El grupo `loyalty-svc` aparece en Kafka UI con sus 3 particiones de
+  `activation.events` y lag 0: leyó **todo** el historial retenido (7 días)
+  desde el inicio, sin que los demás servicios se enteren (no llega ningún
+  email nuevo, no se crea ninguna cuenta nueva).
+- `loyalty.points_awards` tiene **una fila por activación completada**, con
+  `points: 100`. Los puntos de un cliente son la suma de sus filas:
+  ```bash
+  docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('loyalty').points_awards.find({customerId:'demo-esc4-3'}).pretty()"
+  ```
+- Si el mismo evento se procesa otra vez (reentrega o replay), el índice único
+  `activationId_unique` descarta el duplicado y no se otorgan puntos dos veces:
+  el log muestra `Puntos ya otorgados, duplicado descartado`.
+
+**Limpieza / reset para repetir el replay**: hay que borrar **los dos**
+estados, el de Mongo y el offset del grupo. Si se borra solo uno, el replay no
+vuelve a empezar desde el principio.
+
+```bash
+# 1. Parar loyalty (el grupo tiene que estar vacío para poder borrar sus offsets)
+docker compose --profile loyalty stop loyalty-service
+
+# 2. Borrar la base de loyalty
+docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('loyalty').dropDatabase()"
+
+# 3. Borrar el grupo: así vuelve a arrancar desde el principio del topic
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 --delete --group loyalty-svc
+
+# 4. Volver a levantarlo: reprocesa todo el historial y vuelve a otorgar los puntos
+docker compose --profile loyalty up -d loyalty-service
+```
+
+Para dejar el stack como estaba: `docker compose --profile loyalty stop
+loyalty-service` (la base y el grupo se borran con los comandos de arriba).
+
 ## Arquitectura
 
 ```mermaid
