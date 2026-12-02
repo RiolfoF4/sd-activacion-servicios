@@ -1,0 +1,897 @@
+// =============================================================================
+// crm-probe.mjs — Verifica el consumidor de CRM/analítica (Fase 3, incremento 4)
+// =============================================================================
+// Uso:
+//   pnpm crm:probe
+//   API_URL=http://localhost:3000 pnpm crm:probe
+//
+// Requiere que el compose esté levantado:
+//   docker compose up -d --build
+//
+// Qué comprueba:
+//   1. Camino feliz: una activación termina ACTIVE y en `crm_analytics.event_log`
+//      quedan sus 4 eventos, cada uno EXACTAMENTE una vez y con el mismo
+//      correlationId.
+//   2. Camino fallido: una activación con simulateFailure=provisioning termina
+//      FAILED y en event_log quedan sus 5 eventos (incluida la compensación
+//      BillingAccountCancelled), cada uno exactamente una vez.
+//   3. Traza por correlationId: una consulta ordenada reconstruye la historia
+//      de la activación en el orden documentado (occurredAt y, a empate,
+//      receivedAt).
+//   4. Replay: se resetean los offsets del grupo a `earliest` y se vuelve a
+//      levantar el servicio. Se relee TODO el historial y event_log NO crece:
+//      el índice único `eventId_unique` descarta cada reentrega.
+//   5. No publica nada: los log-end-offset de los 4 topics de negocio no se
+//      mueven durante el replay (si CRM publicara, se moverían).
+//   6. Reintentos + DLQ: un evento con un payload que no se puede castear va a
+//      `billing.events.dlq` con los headers `x-dlq-*` del grupo crm-analytics-svc,
+//      NO queda en event_log y la partición sigue (un evento válido posterior
+//      con la misma key se registra normal).
+//   7. El grupo existe en Kafka y solo está suscrito a los 4 topics de
+//      negocio (no a las DLQ), con lag 0 al terminar.
+//
+// El replay detiene y vuelve a levantar el servicio de CRM
+// (`docker compose stop/start crm-analytics-service`), así que el probe tiene
+// que correr desde la raíz del repo.
+//
+// Los topics están duplicados en libs/contracts/src/topics.ts y en
+// docker/create-topics.sh: si cambian allá, hay que actualizarlos acá.
+// =============================================================================
+
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { Kafka, logLevel } from 'kafkajs';
+import { MongoClient } from 'mongodb';
+
+const API_URL = (process.env.API_URL ?? 'http://localhost:3000').replace(
+  /\/$/,
+  '',
+);
+const KAFKA_BROKERS = (process.env.KAFKA_BROKERS ?? 'localhost:9092').split(',');
+const CRM_MONGO_URI =
+  process.env.CRM_MONGO_URI ??
+  'mongodb://localhost:27017/crm_analytics?replicaSet=rs0&directConnection=true';
+const TIMEOUT_MS = Number(process.env.CRM_PROBE_TIMEOUT_MS ?? 120_000);
+const POLL_MS = 300;
+const PLAN_ID = 'CRM-PROBE';
+
+const TOPICS = {
+  requested: 'activation.requested',
+  billing: 'billing.events',
+  provisioning: 'provisioning.events',
+  activation: 'activation.events',
+};
+
+const BUSINESS_TOPICS = [
+  TOPICS.requested,
+  TOPICS.billing,
+  TOPICS.provisioning,
+  TOPICS.activation,
+];
+
+const DLQ = {
+  requested: `${TOPICS.requested}.dlq`,
+  billing: `${TOPICS.billing}.dlq`,
+  provisioning: `${TOPICS.provisioning}.dlq`,
+  activation: `${TOPICS.activation}.dlq`,
+};
+
+const GROUP = 'crm-analytics-svc';
+const EXPECTED_ATTEMPTS = '4';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function fail(message, details) {
+  console.error(`\n[crm-probe] ERROR: ${message}`);
+  if (details !== undefined) {
+    console.error(JSON.stringify(details, null, 2));
+  }
+  process.exit(1);
+}
+
+function check(condition, message, details) {
+  if (!condition) fail(message, details);
+}
+
+async function waitUntil(predicate, timeoutMs, label) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const value = await predicate();
+    if (value) return value;
+    await sleep(POLL_MS);
+  }
+  fail(`timeout esperando ${label}`);
+}
+
+// -----------------------------------------------------------------------------
+// API
+// -----------------------------------------------------------------------------
+
+async function waitForApi() {
+  const started = Date.now();
+  while (Date.now() - started < TIMEOUT_MS) {
+    try {
+      const response = await fetch(`${API_URL}/activations/probe-ready`, {
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (response.status === 404) return;
+    } catch {
+      // La API todavía no acepta conexiones: reintentar.
+    }
+    await sleep(POLL_MS);
+  }
+  fail(`la API no respondió en ${TIMEOUT_MS} ms (${API_URL})`);
+}
+
+async function createActivation({ customerId, simulateFailure }) {
+  const response = await fetch(`${API_URL}/activations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      customerId,
+      planId: PLAN_ID,
+      ...(simulateFailure ? { simulateFailure } : {}),
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  const created = await response.json().catch(() => undefined);
+  check(
+    response.status === 202 && created?.activationId,
+    `POST /activations devolvió ${response.status}`,
+    created,
+  );
+  return created.activationId;
+}
+
+async function getActivation(activationId) {
+  const response = await fetch(`${API_URL}/activations/${activationId}`, {
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) return undefined;
+  return response.json();
+}
+
+async function waitForStatus(activationId, status) {
+  await waitUntil(
+    async () => (await getActivation(activationId))?.status === status,
+    TIMEOUT_MS,
+    `la activación ${activationId} llegue a ${status}`,
+  );
+}
+
+// -----------------------------------------------------------------------------
+// Kafka
+// -----------------------------------------------------------------------------
+
+const kafka = new Kafka({
+  clientId: 'crm-probe',
+  brokers: KAFKA_BROKERS,
+  logLevel: logLevel.NOTHING,
+});
+const admin = kafka.admin();
+const producer = kafka.producer();
+
+// Lee el topic desde el principio hasta el high watermark capturado al inicio
+// y devuelve los mensajes que cumplen el predicado.
+async function scanTopic(topic, predicate = () => true) {
+  const offsets = await admin.fetchTopicOffsets(topic);
+  const pending = new Map(offsets.map((o) => [o.partition, Number(o.high)]));
+  const matches = [];
+
+  if ([...pending.values()].every((n) => n === 0)) return matches;
+
+  const consumer = kafka.consumer({
+    groupId: `crm-probe-scan-${randomUUID()}`,
+  });
+
+  await consumer.connect();
+  try {
+    await consumer.subscribe({ topic, fromBeginning: true });
+
+    consumer
+      .run({
+        eachMessage: async ({ partition, message }) => {
+          pending.set(partition, (pending.get(partition) ?? 0) - 1);
+
+          let parsed;
+          try {
+            parsed = JSON.parse(message.value?.toString() ?? 'null');
+          } catch {
+            parsed = null;
+          }
+
+          const header = (name) => {
+            const value = message.headers?.[name];
+            if (value === undefined) return undefined;
+            return Buffer.isBuffer(value) ? value.toString() : String(value);
+          };
+
+          const candidate = {
+            topic,
+            partition,
+            offset: message.offset,
+            key: message.key?.toString(),
+            value: message.value?.toString(),
+            parsed,
+            headers: {
+              reason: header('x-dlq-reason'),
+              errorName: header('x-dlq-error-name'),
+              originTopic: header('x-dlq-origin-topic'),
+              originPartition: header('x-dlq-origin-partition'),
+              originOffset: header('x-dlq-origin-offset'),
+              consumerGroup: header('x-dlq-consumer-group'),
+              attempts: header('x-dlq-attempts'),
+              eventId: header('x-dlq-event-id'),
+              eventType: header('x-dlq-event-type'),
+              failedAt: header('x-dlq-failed-at'),
+            },
+          };
+
+          if (predicate(candidate)) matches.push(candidate);
+        },
+      })
+      .catch(() => {
+        // disconnect() rechaza el run(); no es un error del probe.
+      });
+
+    await waitUntil(
+      () => [...pending.values()].every((n) => n <= 0),
+      30_000,
+      `leer ${topic} hasta el high watermark`,
+    );
+  } finally {
+    await consumer.disconnect().catch(() => undefined);
+  }
+
+  return matches;
+}
+
+// Log-end offset de un topic: la última posición con mensaje.
+async function topicEndOffsets(topic) {
+  const offsets = await admin.fetchTopicOffsets(topic);
+  return offsets.map((o) => ({ partition: o.partition, end: Number(o.high) }));
+}
+
+async function publish(topic, key, envelope) {
+  const [metadata] = await producer.send({
+    topic,
+    messages: [{ key, value: JSON.stringify(envelope) }],
+  });
+
+  return {
+    partition: metadata.partition,
+    offset: Number(metadata.baseOffset),
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Mongo
+// -----------------------------------------------------------------------------
+
+const crmClient = new MongoClient(CRM_MONGO_URI);
+
+function crmDb() {
+  return crmClient.db();
+}
+
+function eventLog() {
+  return crmDb().collection('event_log');
+}
+
+// Los eventos de una activación, en el orden documentado de la traza:
+// occurredAt (reloj del productor) y, a empate, receivedAt (reloj del consumidor).
+function traceOrder(a, b) {
+  const byOccurred = a.occurredAt.getTime() - b.occurredAt.getTime();
+  if (byOccurred !== 0) return byOccurred;
+  return a.receivedAt.getTime() - b.receivedAt.getTime();
+}
+
+async function traceOf(activationId) {
+  const docs = await eventLog().find({ correlationId: activationId }).toArray();
+  return docs.sort(traceOrder);
+}
+
+async function countByEventId(eventId) {
+  return eventLog().countDocuments({ eventId });
+}
+
+// Cada eventId del log tiene que estar una sola vez. Un replay que duplicara
+// entradas rompería este conteo.
+async function assertNoDuplicateEventIds() {
+  const duplicates = await eventLog()
+    .aggregate([
+      { $group: { _id: '$eventId', count: { $sum: 1 } } },
+      { $match: { count: { $gt: 1 } } },
+      { $limit: 5 },
+    ])
+    .toArray();
+
+  check(
+    duplicates.length === 0,
+    'event_log tiene eventIds repetidos',
+    duplicates,
+  );
+}
+
+async function assertIndexes() {
+  const indexes = await eventLog().indexes();
+  const unique = indexes.find((i) => i.name === 'eventId_unique');
+  const lookup = indexes.find((i) => i.name === 'correlationId_lookup');
+
+  check(
+    unique?.unique === true,
+    'falta el índice único eventId_unique en crm_analytics.event_log',
+    indexes,
+  );
+  check(
+    lookup !== undefined,
+    'falta el índice correlationId_lookup en crm_analytics.event_log',
+    indexes,
+  );
+}
+
+// -----------------------------------------------------------------------------
+// Docker (reinicio del servicio para el replay)
+// -----------------------------------------------------------------------------
+
+function dockerCompose(...args) {
+  return execFileSync('docker', ['compose', ...args], {
+    encoding: 'utf8',
+    // En Windows `docker` es un .exe: sin shell, pero con el cwd del repo.
+    windowsHide: true,
+  });
+}
+
+function kafkaConsumerGroups(...args) {
+  return execFileSync(
+    'docker',
+    [
+      'compose',
+      'exec',
+      '-T',
+      'kafka',
+      '/opt/kafka/bin/kafka-consumer-groups.sh',
+      '--bootstrap-server',
+      'kafka:19092',
+      ...args,
+    ],
+    { encoding: 'utf8', windowsHide: true },
+  );
+}
+
+// -----------------------------------------------------------------------------
+// Escenarios
+// -----------------------------------------------------------------------------
+
+// Verifica que una activación dejó en event_log exactamente sus eventos,
+// una vez cada uno y con el mismo correlationId.
+async function assertActivationLogged(activationId, expectedTypes, label) {
+  const trace = await waitUntil(
+    async () => {
+      const docs = await traceOf(activationId);
+      const types = docs.map((d) => d.eventType);
+      const complete = expectedTypes.every((type) => types.includes(type));
+      return complete ? docs : undefined;
+    },
+    TIMEOUT_MS,
+    `que ${label} aparezca completa en event_log (${activationId})`,
+  );
+
+  const types = trace.map((d) => d.eventType);
+
+  check(
+    trace.length === expectedTypes.length,
+    `${label}: event_log tiene ${trace.length} eventos y se esperaban ${expectedTypes.length}`,
+    { activationId, tipos: types },
+  );
+
+  for (const expected of expectedTypes) {
+    const count = types.filter((type) => type === expected).length;
+    check(
+      count === 1,
+      `${label}: el evento ${expected} aparece ${count} veces en event_log`,
+      { activationId, tipos: types },
+    );
+  }
+
+  // Todos los eventos de la activación comparten el correlationId.
+  const wrongCorrelation = trace.filter(
+    (doc) => doc.correlationId !== activationId,
+  );
+  check(
+    wrongCorrelation.length === 0,
+    `${label}: hay eventos con otro correlationId`,
+    wrongCorrelation.map((d) => d.correlationId),
+  );
+
+  // Y cada document tiene los datos para ubicarlo.
+  for (const doc of trace) {
+    check(
+      typeof doc.eventId === 'string' &&
+        doc.eventId.length > 0 &&
+        typeof doc.customerId === 'string' &&
+        doc.customerId.length > 0 &&
+        typeof doc.source === 'string' &&
+        doc.source.length > 0 &&
+        doc.occurredAt instanceof Date &&
+        doc.receivedAt instanceof Date &&
+        typeof doc.topic === 'string' &&
+        Number.isInteger(doc.partition) &&
+        typeof doc.offset === 'string',
+      `${label}: el evento ${doc.eventType} está incompleto en event_log`,
+      doc,
+    );
+  }
+
+  // Cada eventId aparece una sola vez en toda la colección.
+  for (const doc of trace) {
+    check(
+      (await countByEventId(doc.eventId)) === 1,
+      `${label}: el eventId ${doc.eventId} aparece más de una vez en event_log`,
+    );
+  }
+
+  return trace.map((d) => d.eventType);
+}
+
+async function probeHappyPath() {
+  const customerId = `crm-probe-happy-${Date.now()}`;
+  const activationId = await createActivation({ customerId });
+  await waitForStatus(activationId, 'ACTIVE');
+
+  const expected = [
+    'ActivationRequested',
+    'BillingAccountCreated',
+    'ProvisioningCompleted',
+    'ActivationCompleted',
+  ];
+
+  const types = await assertActivationLogged(
+    activationId,
+    expected,
+    'camino feliz',
+  );
+
+  return { activationId, customerId, tipos: types };
+}
+
+async function probeFailurePath() {
+  const customerId = `crm-probe-failure-${Date.now()}`;
+  const activationId = await createActivation({
+    customerId,
+    simulateFailure: 'provisioning',
+  });
+  await waitForStatus(activationId, 'FAILED');
+
+  const expected = [
+    'ActivationRequested',
+    'BillingAccountCreated',
+    'ProvisioningFailed',
+    'ActivationFailed',
+    'BillingAccountCancelled',
+  ];
+
+  const types = await assertActivationLogged(
+    activationId,
+    expected,
+    'camino fallido',
+  );
+
+  return { activationId, customerId, tipos: types };
+}
+
+// La traza se consulta por correlationId y se ordena por occurredAt (productor)
+// y receivedAt (consumidor). El orden resultante tiene que contar la historia
+// de la saga en ese orden.
+async function probeTraceByCorrelationId(happy) {
+  const trace = await traceOf(happy.activationId);
+  const types = trace.map((d) => d.eventType);
+
+  check(
+    types.join(' > ') ===
+      [
+        'ActivationRequested',
+        'BillingAccountCreated',
+        'ProvisioningCompleted',
+        'ActivationCompleted',
+      ].join(' > '),
+    'la traza por correlationId no reconstruye la historia en el orden documentado',
+    types,
+  );
+
+  // occurredAt y receivedAt tienen que estar ordenados (es el índice de la traza).
+  for (let i = 1; i < trace.length; i++) {
+    check(
+      traceOrder(trace[i - 1], trace[i]) <= 0,
+      'la traza no está ordenada por occurredAt/receivedAt',
+      trace.map((d) => ({
+        eventType: d.eventType,
+        occurredAt: d.occurredAt,
+        receivedAt: d.receivedAt,
+      })),
+    );
+  }
+
+  return {
+    activationId: happy.activationId,
+    orden: types,
+    occurredAt: trace.map((d) => d.occurredAt.toISOString()),
+  };
+}
+
+// Replay: reset de offsets a `earliest` y se vuelve a levantar el servicio.
+// Se relee todo el historial: event_log no debe crecer (índice único).
+async function probeReplayDoesNotDuplicate() {
+  const before = {
+    total: await eventLog().countDocuments(),
+    offsets: await Promise.all(
+      BUSINESS_TOPICS.map(async (topic) => ({
+        topic,
+        offsets: await topicEndOffsets(topic),
+      })),
+    ),
+  };
+
+  console.log(
+    `[crm-probe] reiniciando el servicio de CRM con los offsets reseteados a earliest (${before.total} documentos en event_log)`,
+  );
+
+  dockerCompose('stop', 'crm-analytics-service');
+
+  // El reset de offsets exige que el grupo no tenga miembros activos.
+  for (const topic of BUSINESS_TOPICS) {
+    await waitUntil(
+      () => {
+        try {
+          kafkaConsumerGroups(
+            '--group',
+            GROUP,
+            '--topic',
+            topic,
+            '--reset-offsets',
+            '--to-earliest',
+            '--execute',
+          );
+          return true;
+        } catch {
+          // Todavía hay miembros activos: reintentar.
+          return false;
+        }
+      },
+      30_000,
+      `reset de offsets de ${GROUP} en ${topic}`,
+    );
+  }
+
+  dockerCompose('start', 'crm-analytics-service');
+
+  // El grupo vuelve a consumir desde el inicio: sus offsets confirmados
+  // tienen que volver a alcanzar el log-end-offset de cada partición.
+  await waitUntil(
+    async () => {
+      const entries = await admin.fetchOffsets({
+        groupId: GROUP,
+        topics: BUSINESS_TOPICS,
+      });
+
+      return BUSINESS_TOPICS.every((topic) => {
+        const end = before.offsets.find((o) => o.topic === topic)?.offsets ?? [];
+        const entry = entries.find((e) => e.topic === topic);
+        if (!entry) return false;
+
+        return end.every((partition) => {
+          const committed = entry.partitions.find(
+            (p) => p.partition === partition.partition,
+          );
+          return (
+            committed !== undefined &&
+            Number(committed.offset) >= partition.end
+          );
+        });
+      });
+    },
+    TIMEOUT_MS,
+    `que ${GROUP} vuelva a consumir todo el historial`,
+  );
+
+  const after = {
+    total: await eventLog().countDocuments(),
+    offsets: await Promise.all(
+      BUSINESS_TOPICS.map(async (topic) => ({
+        topic,
+        offsets: await topicEndOffsets(topic),
+      })),
+    ),
+  };
+
+  check(
+    after.total === before.total,
+    'el replay duplicó entradas en event_log',
+    { antes: before.total, despues: after.total },
+  );
+
+  await assertNoDuplicateEventIds();
+
+  // CRM no publica: durante el replay los topics de negocio no crecen.
+  const grew = [];
+  for (const topic of BUSINESS_TOPICS) {
+    const beforeOffsets = before.offsets.find((o) => o.topic === topic).offsets;
+    const afterOffsets = after.offsets.find((o) => o.topic === topic).offsets;
+
+    for (const partition of beforeOffsets) {
+      const now = afterOffsets.find((p) => p.partition === partition.partition);
+      if (now && now.end > partition.end) {
+        grew.push({ topic, partition: partition.partition, antes: partition.end, despues: now.end });
+      }
+    }
+  }
+
+  check(
+    grew.length === 0,
+    'CRM publicó mensajes en los topics de negocio (los log-end-offset se movieron)',
+    grew,
+  );
+
+  // El log del servicio muestra los descartes por duplicado.
+  const logs = dockerCompose('logs', '--no-color', 'crm-analytics-service');
+  const discarded = logs.split('\n').filter((line) =>
+    line.includes('Evento duplicado descartado'),
+  ).length;
+  check(
+    discarded > 0,
+    'el replay no dejó rastros de "Evento duplicado descartado" en el log del servicio',
+    { descartados: discarded },
+  );
+
+  return {
+    documentosAntes: before.total,
+    documentosDespues: after.total,
+    duplicadosDescartados: discarded,
+    topicsSinCambios: grew.length === 0,
+  };
+}
+
+// Fallo técnico: un payload que no se puede castear a Date (occurredAt) revienta
+// dentro del insert. El guard reintenta 3 veces y el mensaje termina en la DLQ
+// del topic de origen, con los headers del grupo que falló.
+async function probeTechnicalFailureGoesToDlq() {
+  const customerId = `crm-probe-dlq-${Date.now()}`;
+  const activationId = `act-crm-poison-${randomUUID().slice(0, 6)}`;
+  const eventId = `evt-${randomUUID()}`;
+
+  const poison = {
+    eventId,
+    eventType: 'BillingAccountCreated',
+    version: 1,
+    // occurredAt inválido: `new Date({...})` no castea a Date.
+    occurredAt: { poison: true },
+    correlationId: activationId,
+    customerId,
+    source: 'crm-probe',
+    payload: { billingAccountId: `bil-${activationId}`, planId: PLAN_ID },
+  };
+
+  const startedAt = Date.now();
+  const published = await publish(TOPICS.billing, customerId, poison);
+  console.log(
+    `[crm-probe] mensaje envenenado publicado en ${TOPICS.billing}[${published.partition}] offset ${published.offset}`,
+  );
+
+  const dlqMessage = await waitUntil(
+    async () => {
+      const matches = await scanTopic(
+        DLQ.billing,
+        (c) =>
+          c.headers.eventId === eventId &&
+          c.headers.consumerGroup === GROUP,
+      );
+      return matches[0];
+    },
+    TIMEOUT_MS,
+    `${DLQ.billing} reciba el eventId=${eventId} del grupo ${GROUP}`,
+  );
+
+  const elapsedMs = Date.now() - startedAt;
+
+  check(
+    dlqMessage.headers.originTopic === TOPICS.billing,
+    'la DLQ no apunta al topic de origen',
+    dlqMessage.headers,
+  );
+  check(
+    dlqMessage.headers.originPartition === String(published.partition),
+    'la DLQ no registra la partición de origen',
+    dlqMessage.headers,
+  );
+  check(
+    dlqMessage.headers.originOffset === String(published.offset),
+    'la DLQ no registra el offset de origen',
+    dlqMessage.headers,
+  );
+  check(
+    dlqMessage.headers.attempts === EXPECTED_ATTEMPTS,
+    `la DLQ no registra ${EXPECTED_ATTEMPTS} intentos`,
+    dlqMessage.headers,
+  );
+  check(
+    typeof dlqMessage.headers.reason === 'string' &&
+      dlqMessage.headers.reason.length > 0,
+    'la DLQ no tiene motivo',
+    dlqMessage.headers,
+  );
+  check(
+    elapsedMs >= 7_000,
+    `la DLQ apareció en ${elapsedMs} ms: no se respetaron las esperas 1s/2s/4s`,
+    { elapsedMs },
+  );
+
+  // El evento que falló NO quedó registrado.
+  check(
+    (await countByEventId(eventId)) === 0,
+    'el mensaje que terminó en la DLQ quedó en event_log',
+  );
+
+  // La partición no quedó bloqueada: un evento válido con la misma key
+  // (misma partición) se registra normal.
+  const valid = {
+    eventId: `evt-${randomUUID()}`,
+    eventType: 'BillingAccountCreated',
+    version: 1,
+    occurredAt: new Date().toISOString(),
+    correlationId: activationId,
+    customerId,
+    source: 'crm-probe',
+    payload: { billingAccountId: `bil-${activationId}`, planId: PLAN_ID },
+  };
+
+  const validPublished = await publish(TOPICS.billing, customerId, valid);
+  check(
+    validPublished.partition === published.partition,
+    'el evento válido no cayó en la misma partición que el envenenado',
+    { envenenada: published.partition, valida: validPublished.partition },
+  );
+
+  await waitUntil(
+    async () => (await countByEventId(valid.eventId)) === 1,
+    TIMEOUT_MS,
+    `que CRM registre el evento válido posterior (${valid.eventId})`,
+  );
+
+  return {
+    poisonEventId: eventId,
+    partition: published.partition,
+    offset: published.offset,
+    dlqMs: elapsedMs,
+    reason: dlqMessage.headers.reason,
+    validEventId: valid.eventId,
+    validRegistrado: true,
+  };
+}
+
+// El grupo existe, está suscrito solo a los 4 topics de negocio y tiene lag 0.
+async function probeConsumerGroup() {
+  const { groups } = await admin.listGroups();
+  const group = groups.find((g) => g.groupId === GROUP);
+
+  check(
+    group !== undefined,
+    `el grupo ${GROUP} no aparece en Kafka`,
+    groups.map((g) => g.groupId),
+  );
+
+  const described = kafkaConsumerGroups('--group', GROUP, '--describe');
+
+  // La salida tiene una línea vacía al principio y una de cabecera: solo
+  // interesan las filas del grupo.
+  const rows = described
+    .split('\n')
+    .map((line) => line.trim().split(/\s+/))
+    .filter((parts) => parts[0] === GROUP);
+
+  // Las subscribed topics del grupo: los 4 de negocio y ninguna DLQ.
+  const uniqueSubscribed = [...new Set(rows.map((parts) => parts[1]))];
+
+  check(
+    uniqueSubscribed.length === BUSINESS_TOPICS.length &&
+      BUSINESS_TOPICS.every((topic) => uniqueSubscribed.includes(topic)),
+    `el grupo ${GROUP} no está suscrito exactamente a los 4 topics de negocio`,
+    uniqueSubscribed,
+  );
+
+  const dlqSubscribed = uniqueSubscribed.filter((topic) => topic.endsWith('.dlq'));
+  check(
+    dlqSubscribed.length === 0,
+    `el grupo ${GROUP} está suscrito a topics de DLQ`,
+    dlqSubscribed,
+  );
+
+  // Lag 0 en todas las particiones.
+  const withLag = rows.filter((parts) => Number(parts[5]) !== 0);
+  check(
+    withLag.length === 0,
+    `el grupo ${GROUP} tiene lag sin catching up`,
+    withLag.map((parts) => ({ topic: parts[1], partition: parts[2], lag: parts[5] })),
+  );
+
+  return {
+    groupId: GROUP,
+    state: group.state,
+    subscribed: uniqueSubscribed,
+    particiones: rows.length,
+    lag: 0,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Main
+// -----------------------------------------------------------------------------
+async function main() {
+  console.log(`[crm-probe] API: ${API_URL}`);
+  console.log(`[crm-probe] Kafka: ${KAFKA_BROKERS.join(',')}`);
+  console.log(`[crm-probe] Mongo: ${CRM_MONGO_URI}`);
+
+  await waitForApi();
+  await admin.connect();
+  await producer.connect();
+  await crmClient.connect();
+
+  try {
+    console.log('[crm-probe] Escenario 0: índices de crm_analytics.event_log');
+    await assertIndexes();
+    console.log('[crm-probe] Escenario 0 OK');
+
+    console.log('[crm-probe] Escenario 1: camino feliz registrado una sola vez');
+    const happy = await probeHappyPath();
+    console.log(
+      `[crm-probe] Escenario 1 OK: ${happy.activationId} -> ${happy.tipos.join(' > ')}`,
+    );
+
+    console.log('[crm-probe] Escenario 2: camino fallido registrado una sola vez');
+    const failure = await probeFailurePath();
+    console.log(
+      `[crm-probe] Escenario 2 OK: ${failure.activationId} -> ${failure.tipos.join(' > ')}`,
+    );
+
+    console.log('[crm-probe] Escenario 3: traza por correlationId');
+    const trace = await probeTraceByCorrelationId(happy);
+    console.log(
+      `[crm-probe] Escenario 3 OK: ${trace.orden.join(' > ')}`,
+    );
+
+    console.log('[crm-probe] Escenario 4: replay sin duplicar y sin publicar');
+    const replay = await probeReplayDoesNotDuplicate();
+    console.log(
+      `[crm-probe] Escenario 4 OK: ${replay.documentosAntes} documentos antes y ${replay.documentosDespues} después del replay (${replay.duplicadosDescartados} duplicados descartados)`,
+    );
+
+    console.log('[crm-probe] Escenario 5: fallo técnico -> DLQ');
+    const dlq = await probeTechnicalFailureGoesToDlq();
+    console.log(
+      `[crm-probe] Escenario 5 OK: DLQ en ${dlq.dlqMs} ms y la partición siguió`,
+    );
+
+    console.log('[crm-probe] Escenario 6: grupo en Kafka con lag 0');
+    const group = await probeConsumerGroup();
+    console.log(
+      `[crm-probe] Escenario 6 OK: ${group.groupId} suscrito a ${group.subscribed.join(', ')}`,
+    );
+
+    console.log(
+      '\n[crm-probe] OK: crm-analytics verificado (6 escenarios).',
+    );
+    console.log(
+      JSON.stringify(
+        { happy, failure, trace, replay, dlq, group },
+        null,
+        2,
+      ),
+    );
+  } finally {
+    await producer.disconnect().catch(() => undefined);
+    await admin.disconnect().catch(() => undefined);
+    await crmClient.close().catch(() => undefined);
+  }
+}
+
+main().catch((error) => fail(String(error), error));
