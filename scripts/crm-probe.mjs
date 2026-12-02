@@ -40,6 +40,8 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { writeSync } from 'node:fs';
+import { inspect } from 'node:util';
 import { Kafka, logLevel } from 'kafkajs';
 import { MongoClient } from 'mongodb';
 
@@ -81,11 +83,81 @@ const EXPECTED_ATTEMPTS = '4';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function fail(message, details) {
-  console.error(`\n[crm-probe] ERROR: ${message}`);
-  if (details !== undefined) {
-    console.error(JSON.stringify(details, null, 2));
+// Convierte un detalle en algo serializable sin reventar.
+//
+// El problema: JSON.stringify(lanza "Converting circular structure to JSON"
+// si el detalle tiene un Error adentro (los Errors tienen referencias
+// circulares entre `error`, `cause` y el stack). Con ese error encima, el
+// probe perdía el mensaje real del fallo y mostraba un stack inútil.
+function safeDetails(value, ancestors = new Set()) {
+  if (value === undefined || value === null) return value;
+
+  if (value instanceof Error) {
+    return {
+      name: value.name,
+      message: value.message,
+      stack: value.stack,
+    };
   }
+
+  if (typeof value !== 'object') return value;
+
+  // Solo son circulares los ancestros de la rama actual: un objeto repetido
+  // en dos ramas NO es un ciclo.
+  if (ancestors.has(value)) return '[circular]';
+  ancestors.add(value);
+
+  let plain;
+  if (Array.isArray(value)) {
+    plain = value.map((item) => safeDetails(item, ancestors));
+  } else if (value instanceof Map) {
+    plain = Object.fromEntries(
+      [...value.entries()].map(([key, item]) => [
+        String(key),
+        safeDetails(item, ancestors),
+      ]),
+    );
+  } else if (value instanceof Set) {
+    plain = [...value].map((item) => safeDetails(item, ancestors));
+  } else {
+    plain = {};
+    for (const key of Object.keys(value)) {
+      try {
+        plain[key] = safeDetails(value[key], ancestors);
+      } catch (error) {
+        plain[key] = `[no se pudo leer: ${error.message}]`;
+      }
+    }
+  }
+
+  ancestors.delete(value);
+  return plain;
+}
+
+function fail(message, details) {
+  const lines = [`\n[crm-probe] ERROR: ${message}`];
+
+  if (details !== undefined) {
+    const plain = safeDetails(details);
+    let text;
+    try {
+      text = JSON.stringify(plain, null, 2);
+    } catch {
+      text = inspect(plain, { depth: 4 });
+    }
+    lines.push(text);
+  }
+
+  // writeSync + process.exit: console.error puede quedar en el buffer cuando
+  // stderr es un pipe, y el proceso termina enseguida: el mensaje del error
+  // es justo lo que no puede perderse.
+  const text = lines.join('\n') + '\n';
+  try {
+    writeSync(process.stderr.fd, text);
+  } catch {
+    console.error(text);
+  }
+
   process.exit(1);
 }
 
@@ -305,12 +377,36 @@ async function groupState() {
   }
 }
 
-// Líneas de "duplicado descartado" en el log del contenedor de CRM.
-function countDiscardedLogs() {
-  const logs = dockerCompose('logs', '--no-color', 'crm-analytics-service');
+// Líneas de "duplicado descartado" en la VENTANA del replay.
+//
+// No se lee el log completo del container: el container no se recrea entre
+// corridas, así que su log acumula todas las horas de historia y se dispara
+// el límite de buffer de execFileSync (ENOBUFS). Con `--since` se lee solo lo
+// escrito desde el inicio del replay y `--tail` queda como red de seguridad.
+function countDiscardedLogs(sinceIso) {
+  const logs = dockerCompose(
+    'logs',
+    '--no-color',
+    '--since',
+    sinceIso,
+    '--tail',
+    '20000',
+    'crm-analytics-service',
+  );
+
   return logs.split('\n').filter((line) =>
     line.includes('Evento duplicado descartado'),
   ).length;
+}
+
+// Lectura del log que no puede tapar el error que se está reportando: si
+// falla, devuelve el error en vez de reventar.
+function tryCountDiscardedLogs(sinceIso) {
+  try {
+    return { count: countDiscardedLogs(sinceIso), error: undefined };
+  } catch (error) {
+    return { count: -1, error };
+  }
 }
 
 // Resetea el grupo a `earliest` y VERIFICA que el reset se aplicó.
@@ -454,11 +550,18 @@ async function assertIndexes() {
 // Docker (reinicio del servicio para el replay)
 // -----------------------------------------------------------------------------
 
+// El buffer de execFileSync tiene un límite (1 MB por defecto) y `docker
+// compose logs` de un container con muchas horas de vida lo revienta
+// (ENOBUFS). El límite es alto, pero acotado: las lecturas grandes se hacen
+// siempre por ventana (ver countDiscardedLogs).
+const MAX_BUFFER = 8 * 1024 * 1024;
+
 function dockerCompose(...args) {
   return execFileSync('docker', ['compose', ...args], {
     encoding: 'utf8',
     // En Windows `docker` es un .exe: sin shell, pero con el cwd del repo.
     windowsHide: true,
+    maxBuffer: MAX_BUFFER,
   });
 }
 
@@ -475,7 +578,7 @@ function kafkaConsumerGroups(...args) {
       'kafka:19092',
       ...args,
     ],
-    { encoding: 'utf8', windowsHide: true },
+    { encoding: 'utf8', windowsHide: true, maxBuffer: MAX_BUFFER },
   );
 }
 
@@ -670,9 +773,16 @@ async function probeReplayDoesNotDuplicate() {
   // mensaje del historial vuelve a pasar por el índice único.
   const esperaDescartes = mensajes > 0 && before.counts.size > 0;
 
-  // El log del container acumula entre corridas (el container no se recrea),
-  // así que lo que cuenta es el delta: cuántos descartes escribió ESTE replay.
-  const discardedBefore = countDiscardedLogs();
+  // Ventana del replay: a partir de acá se cuentan los descartes. Se leen
+  // SOLO las líneas escritas desde este momento (`docker compose logs
+  // --since`), no el log completo del container: ese log acumula todas las
+  // corridas y revienta el buffer del proceso (ENOBUFS).
+  //
+  // Se backwardean 5 s para tolerar una diferencia mínima entre el reloj del
+  // host y el del demonio Docker. No se cuela el replay anterior: entre
+  // corrida y corrida hay los escenarios 5 y 6, que tardan más de 30 s.
+  const replayStartedAt = Date.now();
+  const ventanaReplay = new Date(replayStartedAt - 5_000).toISOString();
 
   console.log(
     `[crm-probe] reiniciando el servicio de CRM con los offsets reseteados a earliest (${before.total} documentos en event_log, ${mensajes} mensajes en los topics)`,
@@ -727,7 +837,12 @@ async function probeReplayDoesNotDuplicate() {
       // Segunda señal: el servicio registró los descartes por duplicado. Es
       // parte de la espera, no un assert: el assert duro es el invariante del
       // log de abajo.
-      const discarded = countDiscardedLogs();
+      const { count: discarded, error: logError } =
+        tryCountDiscardedLogs(ventanaReplay);
+
+      // Si no se pudo leer el log, se sigue esperando: el error queda en el
+      // diagnóstico del timeout.
+      if (logError) return undefined;
       if (esperaDescartes && discarded === 0) return undefined;
 
       return { discarded };
@@ -769,7 +884,8 @@ async function probeReplayDoesNotDuplicate() {
             offset: p.offset,
           })),
         })),
-        descartadosEnElLog: countDiscardedLogs(),
+        ventanaDelReplay: ventanaReplay,
+        descartadosEnLaVentana: tryCountDiscardedLogs(ventanaReplay),
         documentosEnEventLog: await eventLog().countDocuments(),
       };
     },
@@ -880,7 +996,7 @@ async function probeReplayDoesNotDuplicate() {
     documentosAntes: before.total,
     documentosDespues: after.total,
     eventosNuevosDuranteElReplay: nuevos.length,
-    duplicadosDescartados: replay.discarded - discardedBefore,
+    duplicadosDescartados: replay.discarded,
     topicsSinCambios: grew.length === 0,
   };
 }
@@ -1140,4 +1256,10 @@ async function main() {
   }
 }
 
-main().catch((error) => fail(String(error), error));
+// Un error inesperado se reporta con su mensaje y su stack: el operador tiene
+// que ver QUÉ pasó, no un "Converting circular structure to JSON".
+main().catch((error) => {
+  const message =
+    error instanceof Error ? error.message : String(error);
+  fail(message, error);
+});
