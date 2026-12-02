@@ -14,6 +14,7 @@ import {
   type ProvisioningCompletedPayload,
   type ProvisioningFailedPayload,
 } from '@poc/contracts';
+import type { ProcessedEventMetadata } from '@poc/kafka-toolkit';
 import { ActivationsService } from './activations.service';
 
 type BillingResultPayload =
@@ -21,8 +22,7 @@ type BillingResultPayload =
   | BillingFailedPayload
   | BillingAccountCancelledPayload;
 type ProvisioningResultPayload =
-  | ProvisioningCompletedPayload
-  | ProvisioningFailedPayload;
+  ProvisioningCompletedPayload | ProvisioningFailedPayload;
 
 @Controller()
 export class ActivationsConsumer {
@@ -35,8 +35,12 @@ export class ActivationsConsumer {
     @Payload() envelope: Envelope<BillingResultPayload>,
     @Ctx() rawContext: unknown,
   ): Promise<void> {
-    this.logReceived(envelope, rawContext);
-    await this.activationsService.handleBillingResult(envelope);
+    const metadata = this.logReceived(
+      envelope,
+      rawContext,
+      TOPICS.billingEvents,
+    );
+    await this.activationsService.handleBillingResult(envelope, metadata);
   }
 
   @EventPattern(TOPICS.provisioningEvents)
@@ -44,14 +48,20 @@ export class ActivationsConsumer {
     @Payload() envelope: Envelope<ProvisioningResultPayload>,
     @Ctx() rawContext: unknown,
   ): Promise<void> {
-    this.logReceived(envelope, rawContext);
-    await this.activationsService.handleProvisioningResult(envelope);
+    const metadata = this.logReceived(
+      envelope,
+      rawContext,
+      TOPICS.provisioningEvents,
+    );
+    await this.activationsService.handleProvisioningResult(envelope, metadata);
   }
 
+  // Loguea la recepción y devuelve los metadatos que usa la idempotencia.
   private logReceived(
     envelope: Envelope<unknown>,
     rawContext: unknown,
-  ): void {
+    topic: string,
+  ): ProcessedEventMetadata {
     // Nest 12 tipa @EventPattern y exige que los parámetros extra del handler
     // sean "unknown"; el contexto real sigue siendo un KafkaContext.
     const context = rawContext as KafkaContext;
@@ -61,5 +71,15 @@ export class ActivationsConsumer {
     this.logger.log(
       `${envelope.eventType} recibido (activación=${envelope.correlationId}, eventId=${envelope.eventId}, key=${key}, partition=${context.getPartition()}, offset=${message.offset})`,
     );
+
+    return {
+      eventId: envelope.eventId,
+      eventType: envelope.eventType,
+      topic,
+      correlationId: envelope.correlationId,
+      customerId: envelope.customerId,
+      partition: context.getPartition(),
+      offset: message.offset,
+    };
   }
 }

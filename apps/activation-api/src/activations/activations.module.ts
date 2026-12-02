@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
+import { KafkaToolkitModule } from '@poc/kafka-toolkit';
 import { ActivationsGateway } from './activations.gateway';
 import { ActivationsPublisher } from './activations.publisher';
 import { Activation, ActivationSchema } from './activations.schema';
@@ -13,6 +14,7 @@ import { KafkaProducerModule } from './kafka/kafka-producer.module';
     MongooseModule.forFeature([
       { name: Activation.name, schema: ActivationSchema },
     ]),
+    KafkaToolkitModule,
     KafkaProducerModule,
   ],
   controllers: [ActivationsController, ActivationsConsumer],
