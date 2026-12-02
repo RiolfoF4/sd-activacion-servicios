@@ -180,6 +180,12 @@ docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
 #      Consumer group 'loyalty-svc' has no active members.
 #    Si todavía aparece una fila con un CONSUMER-ID, esperá unos segundos y
 #    repetí el comando hasta que salga ese mensaje.
+#
+#    Si el grupo NO existe (porque ya se había borrado en una corrida anterior
+#    y el servicio no volvió a arrancar), el comando dice:
+#      Consumer group 'loyalty-svc' does not exist.
+#    En ese caso seguí adelante: los offsets ya están borrados y el paso 3 no
+#    hace falta (el `--delete` no aplica sobre un grupo inexistente).
 
 # 3. Borrar el grupo: se pierden los offsets y el consumidor vuelve a arrancar
 #    desde el principio del topic
@@ -187,6 +193,7 @@ docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
   --bootstrap-server localhost:9092 --delete --group loyalty-svc
 
 #    Tiene que responder: Deletion of requested consumer groups ('loyalty-svc') was successful.
+#    Si dice que el grupo no existe, no hay nada que borrar: seguí adelante.
 
 # 4. Recién ahora borrar la base de loyalty
 docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('loyalty').dropDatabase()"
@@ -195,14 +202,35 @@ docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('loyalty').dro
 docker compose --profile loyalty up -d loyalty-service
 ```
 
-**Cómo comprobar que el replay funcionó**: los premios vuelven a ser > 0 y el
-grupo queda en lag 0.
+**Cómo comprobar que el replay funcionó**: el número de premios tiene que
+**estabilizarse**: contá, esperá unos segundos y volvé a contar. Si las dos
+veces da lo mismo, el replay terminó. Recién ahí mirá el lag.
+
+El motivo: el consumidor **confirma los offsets por lote**, así que el lag
+puede llegar a 0 un instante antes de que terminen los últimos efectos (por
+ejemplo, un mensaje que se reintenta con backoff 1s/2s/4s). Con el criterio
+viejo ("premios > 0 y lag 0") se podía dar el replay por terminado con 97
+premios de 102.
 
 ```bash
+# 1. Contar los premios
 docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('loyalty').points_awards.countDocuments()"
 
+# 2. Esperar unos segundos y contar OTRA vez: tiene que dar lo mismo
+docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('loyalty').points_awards.countDocuments()"
+
+# 3. Con el número estable, mirar el lag
 docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
   --bootstrap-server localhost:9092 --describe --group loyalty-svc
+```
+
+Un contraste extra: el total de premios tiene que coincidir con la cantidad de
+activaciones completadas que registró `notification` (o CRM), salvo los
+mensajes envenenados que loyalty rechaza y que van a la DLQ con
+`x-dlq-consumer-group: loyalty-svc`:
+
+```bash
+docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('notification').notifications.countDocuments({eventType:'ActivationCompleted'})"
 ```
 
 Para dejar el stack como estaba: `docker compose --profile loyalty stop
