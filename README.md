@@ -2,7 +2,7 @@
 
 POC de Sistemas Distribuidos: contratar un plan se resuelve publicando un evento en Kafka, sin que ningún servicio llame a otro. La UI muestra el avance en vivo y la compensación cuando algo falla.
 
-**Estado:** Fase 1 y Fase 2 completas; Fase 3 en curso (incremento 1: idempotencia en billing y provisioning). La arquitectura completa está en [`docs/TP8_POC_Activacion_de_Servicios_con_Kafka.md`](docs/TP8_POC_Activacion_de_Servicios_con_Kafka.md).
+**Estado:** Fase 1 y Fase 2 completas; Fase 3 en curso (incrementos 1 y 2: idempotencia en billing, provisioning y `activation-api`). La arquitectura completa está en [`docs/TP8_POC_Activacion_de_Servicios_con_Kafka.md`](docs/TP8_POC_Activacion_de_Servicios_con_Kafka.md).
 
 ## Arranque
 
@@ -111,7 +111,7 @@ Cada app lee `KAFKA_BROKERS`, `KAFKA_CLIENT_ID`, `KAFKA_GROUP_ID` y `MONGO_URI`;
 
 ## Límites
 
-- Billing y provisioning son idempotentes por `eventId` (`processed_events` + transacción); el agregador `activation-api` todavía no lo es (incremento 2), así que una reentrega puede duplicar una entrada del historial.
+- Billing, provisioning y el agregador `activation-api` son idempotentes por `eventId` (`processed_events` + transacción): una reentrega no repite el efecto, el historial ni el resultado de la saga.
 - Sin reintentos ni DLQ (incremento 3): un fallo técnico no se reintenta y no hay `<topic>.dlq`.
 - Si falla SMTP o la publicación de `BillingAccountCancelled`, no hay reintento.
 - La UI solo lista las activaciones creadas en ese navegador (no hay endpoint de listado).

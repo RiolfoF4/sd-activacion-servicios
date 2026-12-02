@@ -1,9 +1,9 @@
 # Plan de Fase 3 — Robusta
 
-**Estado:** incremento 1 completo — incrementos 2–6 en plan
+**Estado:** incrementos 1 y 2 completos — incrementos 3–6 en plan
 **Fase:** 3
 **Línea base:** Fase 2 completa y verificada (2026-12-01); `pnpm smoke` y `pnpm ws:probe` verdes.
-**Próximo incremento:** 2 — Idempotencia en `activation-api`.
+**Próximo incremento:** 3 — Reintentos con backoff y DLQ.
 **Fuente de verdad:** este archivo. Cada sesión actualiza su sección, el handoff y `AGENTS.md`.
 
 ## Alcance
@@ -156,6 +156,8 @@ Cada incremento se trabaja en una sesión distinta:
 
 ### 2. Idempotencia en activation-api
 
+**Estado:** completado (2026-12-02).
+
 **Objetivo:** que un resultado de billing o provisioning reentregado no duplique el historial ni cambie el estado de una activación. El agregador ya tiene guardas de estado, pero una reentrega de `BillingAccountCreated`, `ProvisioningCompleted`, `BillingFailed`, `ProvisioningFailed` o `BillingAccountCancelled` puede agregar una entrada repetida al historial.
 
 **Contexto mínimo:**
@@ -192,15 +194,52 @@ Cada incremento se trabaja en una sesión distinta:
 - ¿Cómo se prueba la reentrega de cada tipo de resultado?
 - ¿Se conservan las guardas de estado tal cual?
 
+**Decisiones tomadas (2026-12-02):**
+
+| Pregunta | Elección | Por qué |
+|---|---|---|
+| Lógica común | Se reutiliza `@poc/kafka-toolkit` (`ProcessedEventsService` + `runOnce`) | Una sola implementación; el agregador usa el mismo `processed_events` con índice único y TTL. `activation-api` suma la dependencia `workspace:*` y `KafkaToolkitModule`. |
+| Consistencia | Registro de idempotencia + efecto de la saga en una transacción de Mongo | El historial, `steps` y `status` cambian todo o nada. La transacción usa la misma sesión que el registro. |
+| Publicación | Snapshots y `ActivationCompleted`/`ActivationFailed` se emiten **después** del commit | Evita avisar de algo que la transacción no confirmó; mantiene la regla de Fase 2. Un crash entre commit y publish sigue perdiendo el aviso (outbox, Fase 4). |
+| Snapshots de un mismo evento | El efecto devuelve **la lista** de snapshots persistidos (paso `IN_PROGRESS` y, si cierra, el terminal) y se emiten en orden | Conserva el orden `PENDING -> IN_PROGRESS -> terminal` que exige `pnpm ws:probe`, sin relajar el probe. El cliente ve un `IN_PROGRESS` que en Mongo ya está superado por milisegundos; el `updatedAt` final ordena la UI. |
+| Activación inexistente | El `eventId` se marca como procesado, se loguea `WARN` y se descarta | El documento se guarda antes de publicar `ActivationRequested`: si falta, Kafka y Mongo están desalineados. En el incremento 3 (reintentos) marcarlo evita reintentar sin fin. |
+| Tipos que el agregador no atiende | No se registran como procesados | Igual que en el incremento 1: `processed_events` cubre solo lo que el servicio ejecuta. |
+| Guardas de estado | Se mantienen (`status IN [PENDING, IN_PROGRESS]`, `steps.X $exists: false`, transiciones guardadas por estado) | Segunda defensa ante eventos distintos de la misma activación. |
+| Cómo se prueba | Se extiende `pnpm idempotency:probe` con 4 escenarios nuevos (8 en total) y `ACTIVATION_MONGO_URI` | Repetible y sin pasos manuales; compara historial, `steps`, `status`, `updatedAt`, topics y `processed_events`. |
+| Snapshots de un duplicado | Se verifica por ausencia de escritura: si `updatedAt` no cambió, no hubo snapshot | El publisher solo emite después de un cambio persistido. |
+
+**Implementado:**
+
+- `apps/activation-api/package.json`: dependencia `@poc/kafka-toolkit: workspace:*`; `ActivationsModule` importa `KafkaToolkitModule`. El `Dockerfile` ya compilaba la librería antes que cada app, así que no cambió.
+- `activations.consumer.ts`: arma `ProcessedEventMetadata` (`eventId`, `eventType`, `topic`, `correlationId`, `customerId`, `partition`, `offset`) desde `KafkaContext` y se lo pasa al service, igual que en billing/provisioning.
+- `activations.service.ts`: `processResult` envuelve el efecto en `processedEvents.runOnce`; todos los `findOneAndUpdate` reciben `{ session }`. El efecto devuelve `ActivationEffect { snapshots, publication? }` y la publicación (snapshots por WebSocket y evento de resultado a `activation.events`) ocurre después del commit. `registerStepResult`/`recordLateStepResult`/`recordHistoryOnly` pasaron a `applyStepResult`/`applyLateStepResult`/`applyHistoryOnly`; `failActivation` y `completeActivationIfReady` ya no publican: devuelven el snapshot y la publicación.
+- Un duplicado se descarta antes del efecto: no agrega historial, no cambia `status`/`steps`, no emite snapshot y no republica `ActivationCompleted`/`ActivationFailed`.
+- `scripts/idempotency-probe.mjs`: agrega `ACTIVATION_MONGO_URI`, verifica los índices en `activation_api` y suma los escenarios 5–8 (duplicado de `BillingAccountCreated`/`ProvisioningCompleted`, de `ProvisioningFailed`, de `BillingAccountCancelled` y de un resultado tardío). Compara `updatedAt` para probar que no hubo escritura y cuenta los resultados publicados antes/después.
+- `README.md` (líneas de estado y límites): el agregador ya no figura como no idempotente.
+
+**Verificación (2026-12-02):**
+
+- `pnpm --filter @poc/activation-api build` y `lint` → sin errores. `format` solo falla por `test/**/*.ts` inexistente (condición previa del repo, no por este cambio).
+- `pnpm ws:probe` → verde: se sigue recibiendo `PENDING -> IN_PROGRESS -> ACTIVE` y `PENDING -> IN_PROGRESS -> FAILED`, con `updatedAt` e historial monotónicos y el último snapshot igual al `GET`.
+- `pnpm smoke` → verde: camino feliz `ACTIVE` con 4 eventos y fallo de provisioning `FAILED` con compensación y un email por escenario.
+- `pnpm idempotency:probe` → verde dos corridas seguidas, 8 escenarios:
+  - (5) reenviar el mismo `BillingAccountCreated` y `ProvisioningCompleted` deja una entrada de cada uno, `status` `ACTIVE`, `updatedAt` sin cambios, un solo `ActivationCompleted` y un documento por `eventId`.
+  - (6) reenviar `ProvisioningFailed` no agrega historial, no republica `ActivationFailed` y deja `status` `FAILED` con `updatedAt` intacto.
+  - (7) reenviar `BillingAccountCancelled` deja una sola entrada y no cambia el `status`.
+  - (8) con `simulateFailure=billing`, el resultado tardío de provisioning queda una vez en `steps` (`OK`) y en el historial, la saga sigue `FAILED` y su reentrega no cambia nada.
+- `activation_api.processed_events`: índices `eventId_unique` (unique), `processedAt_ttl` (604800 s) y `correlationId_lookup` presentes; 1 documento por evento.
+- Logs: `activation-api` registra los descartes como `Evento <tipo> descartado: eventId=... ya procesado (topic=..., grupo=activation-api, partition=..., offset=...)`.
+- Activación inexistente: un `BillingAccountCreated` con `correlationId` inventado se loguea como `no existe la activación ...`, queda en `processed_events` y no crea nada.
+
 **Verificación / DoD:**
 
-- Reenviar el mismo `BillingAccountCreated` y el mismo `ProvisioningCompleted` (mismo `eventId`) deja una sola entrada de cada uno en el historial y no cambia el `status`.
-- Reenviar `BillingFailed` o `ProvisioningFailed` no agrega historial ni vuelve a disparar `ActivationFailed`.
-- Reenviar `BillingAccountCancelled` deja una sola entrada y no cambia el `status`.
-- Un resultado tardío se guarda una sola vez en `steps` y una sola vez en el historial; la saga sigue cerrada.
-- `activation_api.processed_events` tiene un documento por evento; el duplicado se ve como descartado en el log.
-- `pnpm smoke` y `pnpm ws:probe` siguen verdes.
-- Build y lint de `activation-api` pasan.
+- [x] Reenviar el mismo `BillingAccountCreated` y el mismo `ProvisioningCompleted` deja una sola entrada de cada uno y no cambia el `status`.
+- [x] Reenviar `BillingFailed`/`ProvisioningFailed` no agrega historial ni vuelve a disparar `ActivationFailed`.
+- [x] Reenviar `BillingAccountCancelled` deja una sola entrada y no cambia el `status`.
+- [x] Un resultado tardío se guarda una sola vez en `steps` y en el historial; la saga sigue cerrada.
+- [x] `activation_api.processed_events` tiene un documento por evento; el duplicado aparece como descartado en el log.
+- [x] `pnpm smoke` y `pnpm ws:probe` siguen verdes.
+- [x] Build y lint de `activation-api` pasan.
 
 **Conceptos para aprender:**
 
@@ -211,9 +250,12 @@ Cada incremento se trabaja en una sesión distinta:
 
 **Handoff para el incremento 3:**
 
-- Qué colección y qué criterio de idempotencia usa el agregador.
-- Cómo se prueba una reentrega y qué se observa en el WebSocket.
-- Limitaciones que quedan para reintentos/DLQ.
+- **Colección y criterio:** `activation_api.processed_events`, provista por `@poc/kafka-toolkit`: índice único `eventId_unique`, TTL `processedAt_ttl` (7 días) y `correlationId_lookup`. El `consumerGroup` es `activation-api` (`KAFKA_GROUP_ID`). Un `eventId` repetido se descarta antes del efecto.
+- **Qué hace un duplicado:** no toca `activations`, no emite `activation.updated` y no republica `ActivationCompleted`/`ActivationFailed`. Se loguea `descartado` con topic, grupo, partición y offset, y el offset se confirma.
+- **Cómo se prueba:** `pnpm idempotency:probe` (escenarios 5–8) reenvía el sobre original con el mismo `eventId` a `billing.events` o `provisioning.events`, espera el commit del grupo `activation-api` y compara historial, `steps`, `status`, `updatedAt`, los resultados en `activation.events` y `processed_events`. Manual: `docker compose logs activation-api | Select-String descartado` y `db.getSiblingDB('activation_api').processed_events.find()`.
+- **WebSocket:** el orden observable no cambió; `pnpm ws:probe` sigue verde. Los snapshots de un mismo evento se emiten desde `processResult`, después del commit, en el orden en que se persistieron.
+- **Limitaciones para reintentos/DLQ:** `runOnce` propaga cualquier excepción técnica, así que hoy un fallo del efecto deja el mensaje sin confirmar y el transporte de Nest decide qué hacer; el incremento 3 define los reintentos y la DLQ. Un evento que va a la DLQ no debería quedar en `processed_events` (hoy no queda, porque la transacción aborta). Un evento de activación inexistente SÍ queda marcado como procesado: la decisión evita loops y hay que respetarla al reprocesar.
+- **Estado de la verificación:** `pnpm smoke`, `pnpm ws:probe` e `pnpm idempotency:probe` verdes; build y lint de `activation-api` sin errores.
 
 ### 3. Reintentos con backoff y DLQ
 
@@ -497,13 +539,14 @@ Cada incremento se trabaja en una sesión distinta:
 
 ## Handoff
 
-- **Estado del repo:** Fase 1 + Fase 2 completas y verificadas; Fase 3 con el **incremento 1 completo** (idempotencia en billing y provisioning). Incrementos 2–6 solo en plan.
+- **Estado del repo:** Fase 1 + Fase 2 completas y verificadas; Fase 3 con los **incrementos 1 y 2 completos** (idempotencia en billing, provisioning y `activation-api`). Incrementos 3–6 solo en plan.
 - **Línea base:** `docker compose up -d --build`, `pnpm smoke`, `pnpm ws:probe` e `pnpm idempotency:probe` verdes; UI en <http://localhost:5173>, Kafka UI en <http://localhost:8080>, Mailpit en <http://localhost:8025>.
 - **Nuevo en el incremento 1:** `libs/kafka-toolkit` (`processed_events`, `runOnce` transaccional, `hasProcessed`, `KafkaToolkitModule`), wiring en billing y provisioning, `pnpm idempotency:probe`, 5 tests unitarios en la librería, `@poc/kafka-toolkit` en el `Dockerfile` y en los manifiestos de los workspaces.
-- **Limitaciones de Fase 2 que Fase 3 ataca:** `activation-api` todavía no es idempotente por `eventId` (incremento 2), no hay reintentos ni DLQ (incremento 3), la notificación queda `FAILED` sin reintento si falla SMTP, no existe `crm-analytics` y los escenarios 3–5 no están armados.
-- **Cómo probar el duplicado:** `pnpm idempotency:probe` reenvía el mismo sobre con el mismo `eventId` y compara topics, Mongo y offsets. Manual: `docker compose exec mongo mongosh` sobre `billing.processed_events` / `provisioning.processed_events` y `docker compose logs billing-service | Select-String descartado`.
+- **Nuevo en el incremento 2:** `activation-api` usa el mismo toolkit: `activation_api.processed_events`, `runOnce` envolviendo el efecto de la saga (`activations` con `{ session }`) y publicación de snapshots + resultado después del commit. `pnpm idempotency:probe` pasa a 8 escenarios (4 de billing/provisioning + 4 del agregador: resultados felices, fallo, `BillingAccountCancelled` y resultado tardío) y verifica también los índices en `activation_api`.
+- **Limitaciones que siguen:** no hay reintentos ni DLQ (incremento 3), la notificación queda `FAILED` sin reintento si falla SMTP, no existe `crm-analytics` y los escenarios 3–5 no están armados. Un crash entre commit y publish pierde el resultado (outbox, Fase 4).
+- **Cómo probar el duplicado:** `pnpm idempotency:probe` reenvía el mismo sobre con el mismo `eventId` y compara topics, Mongo y offsets. Manual: `docker compose exec mongo mongosh` sobre `billing.processed_events`, `provisioning.processed_events` y `activation_api.processed_events`, y `docker compose logs activation-api | Select-String descartado`.
 - **Cómo probar la DLQ:** inyectar un fallo técnico reproducible en un consumidor y observar los reintentos y `<topic>.dlq`. El mecanismo definitivo se decide en el incremento 3.
-- **Próximo paso:** incremento 2 — Idempotencia en `activation-api`, reutilizando `@poc/kafka-toolkit` y agregando `processed_events` a la base `activation_api`.
+- **Próximo paso:** incremento 3 — Reintentos con backoff (1s/2s/4s) y DLQ por topic, reutilizando el patrón de `@poc/kafka-toolkit` y cuidando que la DLQ no marque el evento como procesado.
 - **Mantenimiento del plan:** cada sesión actualiza la sección de su incremento con lo implementado, las decisiones tomadas y el DoD verificado; luego actualiza este handoff y `AGENTS.md`.
 
 ## Referencias
