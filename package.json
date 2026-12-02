@@ -15,7 +15,8 @@
     "ws:probe": "node scripts/ws-probe.mjs",
     "idempotency:probe": "node scripts/idempotency-probe.mjs",
     "dlq:probe": "node scripts/dlq-probe.mjs",
-    "crm:probe": "node scripts/crm-probe.mjs"
+    "crm:probe": "node scripts/crm-probe.mjs",
+    "phase3:probe": "node scripts/phase3-probe.mjs"
   },
   "devDependencies": {
     "kafkajs": "^2.2.4",
