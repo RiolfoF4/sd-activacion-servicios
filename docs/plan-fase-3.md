@@ -1,9 +1,9 @@
 # Plan de Fase 3 — Robusta
 
-**Estado:** incrementos 1 y 2 completos — incrementos 3–6 en plan
+**Estado:** incrementos 1, 2 y 3 completos — incrementos 4–6 en plan
 **Fase:** 3
 **Línea base:** Fase 2 completa y verificada (2026-12-01); `pnpm smoke` y `pnpm ws:probe` verdes.
-**Próximo incremento:** 3 — Reintentos con backoff y DLQ.
+**Próximo incremento:** 4 — `crm-analytics`.
 **Fuente de verdad:** este archivo. Cada sesión actualiza su sección, el handoff y `AGENTS.md`.
 
 ## Alcance
@@ -43,7 +43,7 @@ Cada incremento se trabaja en una sesión distinta:
 |---|---|---|
 | Orden | Idempotencia → reintentos/DLQ → consumidores nuevos → demos/cierre | Cada incremento deja el flujo más seguro antes de sumar consumidores. |
 | Idempotencia | `processed_events` por servicio, `eventId` único, TTL 7 días | RNF-03 y retención de topics. |
-| Reintentos/DLQ | 3 reintentos con espera 1s/2s/4s; luego DLQ por topic | RNF-04; los headers identifican el grupo que falló. La ambigüedad con "falla 3 veces" se resuelve en el incremento 3. |
+| Reintentos/DLQ | 3 reintentos con espera 1s/2s/4s (4 intentos); luego DLQ por topic | RNF-04; los headers identifican el grupo que falló. Resuelto en el incremento 3: se lee "falla 3 veces" como 3 reintentos después del original. |
 | `crm-analytics` | Consume los 4 topics de negocio, no publica, sin HTTP | RF-10; la traza se consulta por `correlationId` en `event_log`. |
 | `loyalty` | App real `apps/loyalty-service`, perfil Compose `loyalty`, grupo nuevo | Escenario 5 de la spec; no arranca en el `up` normal. |
 | DLQ en la demo | Script/probe repetible; sin opción en la UI | No contamina el contrato de negocio. |
@@ -259,6 +259,8 @@ Cada incremento se trabaja en una sesión distinta:
 
 ### 3. Reintentos con backoff y DLQ
 
+**Estado:** completado (2026-12-02).
+
 **Objetivo:** que un fallo técnico no pierda el mensaje ni bloquee la partición. Cada consumidor reintenta, y si sigue fallando publica el mensaje original en `<topic>.dlq` con el error en los headers y continúa. Los fallos de negocio (`simulateFailure`) no son fallos técnicos y nunca van a la DLQ.
 
 **Contexto mínimo:**
@@ -299,14 +301,52 @@ Cada incremento se trabaja en una sesión distinta:
 - ¿Qué pasa si falla la publicación a la DLQ?
 - ¿3 reintentos (4 intentos) o 3 intentos totales?
 
+**Decisiones tomadas (2026-12-02):**
+
+| Pregunta | Elección | Por qué |
+|---|---|---|
+| Commit de offsets | El reintento vive **dentro** del handler. Si termina bien (aunque haya ido a la DLQ), Nest resuelve y kafkajs confirma el offset y sigue con el próximo mensaje. Si la publicación a la DLQ falla, se lanza y el offset **no** se confirma. | Es la única forma de no bloquear la partición sin perder el mensaje. Nest confirma el offset cuando el handler retorna; un throw deja el mensaje sin confirmar. |
+| Lógica común | `libs/kafka-toolkit`: `retry.ts` y `dlq.ts` puros (con specs), `DlqPublisherService` y `KafkaConsumerGuard` (Nest). | Una sola implementación y un solo test para los cuatro consumidores; `KafkaToolkitModule` ya estaba importado en tres apps. |
+| Forma del mensaje DLQ | Se conservan key, value y headers originales y se agregan `x-dlq-reason`, `x-dlq-error-name`, `x-dlq-origin-topic`, `x-dlq-origin-partition`, `x-dlq-origin-offset`, `x-dlq-consumer-group`, `x-dlq-attempts`, `x-dlq-event-id`, `x-dlq-event-type` y `x-dlq-failed-at`. El motivo se trunca a 1000 caracteres. | La DLQ es re-publicable a mano y, como varios grupos comparten el topic, los headers dicen qué grupo falló y dónde estaba el mensaje. |
+| 3 reintentos vs 3 intentos | 3 reintentos con espera 1s/2s/4s = **4 intentos totales** (`DEFAULT_RETRY_DELAYS_MS = [1000, 2000, 4000]`). | Lectura de "falla 3 veces" (RNF-04) compatible con "reintenta 3 veces" (§09); el intento original no cuenta como reintento. |
+| `processed_events` y DLQ | Un mensaje que termina en la DLQ **no** se marca como procesado: la transacción de `runOnce` aborta y el `eventId` no queda. | Permite el reproceso manual. Se evita el loop porque re-publicar un mensaje que sigue roto lo vuelve a mandar a la DLQ, no lo reintenta en silencio. |
+| Claim de notification | La reserva es reclamable: un documento `PENDING`/`FAILED` se retoma (mismo `_id`, sin chocar con el índice único), un `SENT` se ignora. Un envío fallido se marca `FAILED` y se **relanza** para que el guard reintente. | El reintento del guard y el reproceso desde la DLQ no duplican la fila ni el email; un envío exitoso no se repite. |
+| Falla al publicar la DLQ | `DlqPublisherService` reintenta la publicación 1s/2s; si igual falla, el guard lanza. | Sin DLQ no hay forma de confirmar el offset sin perder el mensaje; kafkajs detiene el consumidor y, al reiniciar, el mensaje se reentrega. |
+| Fallo técnico reproducible | `planId: { poison: true }` (CastError de Mongoose dentro de la transacción) para billing/provisioning, `correlationId: { poison: true }` para el agregador, y Mailpit detenido para notification. | No toca el código de producción y es repetible desde `pnpm dlq:probe`. |
+| `KafkaContext.getMessage()` | Devuelve el mensaje **ya parseado** por Nest (`KafkaParser`): `value` es un objeto y `key` un string, no los bytes crudos. `buildDlqRecord` vuelve a serializar con `JSON.stringify`. | KafkaJS solo acepta `Buffer`/`string`/`null`. El contenido se conserva; el formato exacto (espacios, orden de claves) puede diferir del productor original. |
+
+**Implementado:**
+
+- `libs/kafka-toolkit/src/retry.ts`: `retryWithBackoff` puro con `DEFAULT_RETRY_DELAYS_MS = [1000, 2000, 4000]`, `errorMessage`/`errorName` y el hook `onBeforeAttempt` (heartbeat antes de cada intento). `retry.spec.ts` cubre la secuencia de esperas, el resultado del primer éxito y el relanzamiento del último error.
+- `libs/kafka-toolkit/src/dlq.ts`: `DLQ_HEADERS`, `dlqTopicFor`, `buildDlqRecord`, `encodeBody` y `MAX_DLQ_REASON_LENGTH`. `dlq.spec.ts` cubre headers, motivo truncado y el value ya parseado por Nest.
+- `libs/kafka-toolkit/src/dlq-publisher.service.ts`: producer `kafkajs` propio (no el de Nest), `allowAutoTopicCreation: false`, conexión lazy. `kafka-consumer-guard.service.ts`: `KafkaConsumerGuard.run(event, context, operation)` reintenta, manda heartbeat y publica en `<topic>.dlq`; si la publicación falla, relanza.
+- `KafkaToolkitModule` e `index.ts` exportan el guard y el publisher; `kafkajs` es dependencia directa de la librería.
+- `billing.consumer.ts` (`ActivationRequested`, `ActivationFailed`), `provisioning.consumer.ts` (`ActivationRequested`) y `activations.consumer.ts` (`BillingResult`, `ProvisioningResult`) envuelven su handler con el guard; el handler ya es re-entrante por `runOnce`.
+- `notification.service.ts`: claim reclamable (`PENDING`/`FAILED` se retoman, `SENT` se ignora), `markFailed` con `status: { $ne: 'SENT' }` y relanzamiento del error de envío; `notification.consumer.ts` usa el guard. `notification.module.ts` importa `KafkaToolkitModule` y el manifiesto suma `@poc/kafka-toolkit`.
+- `scripts/dlq-probe.mjs` + script raíz `dlq:probe`: 4 escenarios (billing+provisioning, agregador, fallos de negocio sin DLQ y notification con Mailpit caído + reproceso desde la DLQ).
+
+**Verificación (2026-12-02):**
+
+- `pnpm --filter @poc/kafka-toolkit test` → **3 suites, 17 tests** verdes (retry, dlq y `runOnce`).
+- Build de `contracts`, `kafka-toolkit`, `billing-service`, `provisioning-service`, `activation-api` y `notification-service` → sin errores; `lint` de las cinco apps y de la librería → sin errores.
+- `pnpm dlq:probe` → verde, 4 escenarios:
+  - **Billing y provisioning:** un `ActivationRequested` con `planId: { poison: true }` revienta dentro de la transacción de `runOnce`; la DLQ de `billing-svc` aparece en 13 529 ms y la de `provisioning-svc` en 22 298 ms (incluyen cola). Los logs muestran `Intento 1/4 falló; reintento en 1000 ms`, `… 2000 ms` y `… 4000 ms`.
+  - **Agregador:** un `BillingFailed` con `correlationId` no-string va a `billing.events.dlq` en 13 648 ms; no cambia el estado de la activación y un evento válido posterior se procesa.
+  - **Notification:** con Mailpit detenido, el `ActivationCompleted` va a `activation.events.dlq` (73 327 ms) y la notificación queda `FAILED`; al volver Mailpit, re-publicar el mensaje de la DLQ retoma la **misma** notificación (`_id` igual), la marca `SENT` y manda **un** email.
+  - **Fallos de negocio:** `simulateFailure=billing` y `simulateFailure=provisioning` terminan `FAILED` con su evento de fallo y **0** entradas en la DLQ.
+- Headers reales en `activation.events.dlq` (grupo `notification-svc`): `x-dlq-reason = connect EHOSTUNREACH 172.19.0.3:1025`, `x-dlq-error-name = Error`, `x-dlq-origin-topic = activation.events`, `x-dlq-origin-partition = 2`, `x-dlq-origin-offset = 27`, `x-dlq-consumer-group = notification-svc`, `x-dlq-attempts = 4`, `x-dlq-event-type = ActivationCompleted`. En `activation.requested.dlq`: `x-dlq-error-name = CastError`, `x-dlq-attempts = 4`.
+- `processed_events` del evento en la DLQ → **0** documentos en `billing` y en `activation_api`.
+- Offsets confirmados más allá del mensaje envenenado (`billing-svc` `activation.requested` → `0:31 1:27 2:35`), y una activación válida publicada después con la misma key termina `ACTIVE`.
+- `pnpm smoke`, `pnpm ws:probe` y `pnpm idempotency:probe` verdes después del cambio.
+
 **Verificación / DoD:**
 
-- Inyectar un fallo técnico reproducible en un consumidor con efecto en Mongo: el log muestra los 3 reintentos con esperas ~1s/2s/4s, el mensaje original aparece en `<topic>.dlq` con los headers y un mensaje válido publicado después se procesa normalmente.
-- Repetir la prueba en `notification` con SMTP caído: se ven los reintentos; si Mailpit vuelve antes del último intento, el email se envía; si no, el evento termina en `activation.events.dlq`.
-- `simulateFailure=billing` y `simulateFailure=provisioning` siguen terminando `FAILED` con compensación y sin entradas en la DLQ.
-- Un evento ya procesado sigue sin duplicar efectos (idempotencia de los incrementos 1–2).
-- La DLQ se ve en Kafka UI; `pnpm smoke` y `pnpm ws:probe` siguen verdes.
-- Build y lint de las apps tocadas pasan.
+- [x] Inyectar un fallo técnico reproducible en un consumidor con efecto en Mongo: el log muestra los 3 reintentos con esperas ~1s/2s/4s, el mensaje original aparece en `<topic>.dlq` con los headers y un mensaje válido publicado después se procesa normalmente.
+- [x] Repetir la prueba en `notification` con SMTP caído: se ven los reintentos y el evento termina en `activation.events.dlq`; al volver Mailpit, el reproceso desde la DLQ manda el email.
+- [x] `simulateFailure=billing` y `simulateFailure=provisioning` siguen terminando `FAILED` con compensación y sin entradas en la DLQ.
+- [x] Un evento ya procesado sigue sin duplicar efectos (idempotencia de los incrementos 1–2).
+- [x] La DLQ se ve en Kafka UI; `pnpm smoke` y `pnpm ws:probe` siguen verdes.
+- [x] Build y lint de las apps tocadas pasan.
 
 **Conceptos para aprender:**
 
@@ -317,10 +357,14 @@ Cada incremento se trabaja en una sesión distinta:
 
 **Handoff para el incremento 4:**
 
-- Dónde vive la lógica de reintentos/DLQ y cómo se usa.
-- Cómo se inyecta y se verifica un fallo técnico.
-- Qué mensajes son seguros de reprocesar y cuáles requieren intervención.
-- Estado de la notificación y de las DLQ.
+- **Dónde vive la lógica:** `@poc/kafka-toolkit`. `KafkaConsumerGuard.run({ topic, eventId, eventType }, context, () => efecto)` es el único punto que hay que usar al sumar un consumidor (`crm-analytics`). Reintenta 3 veces (1s/2s/4s) y publica en `<topic>.dlq` con headers `x-dlq-*`. El efecto tiene que ser **re-entrante** porque el guard lo repite.
+- **Requisito para un consumidor nuevo:** que `KafkaToolkitModule` esté importado (ya lo está en billing, provisioning, activation-api y notification) y que el handler sea idempotente por `eventId` (o reclamable) para que el reintento no duplique efectos.
+- **Cómo se inyecta y verifica un fallo técnico:** `pnpm dlq:probe` usa `planId: { poison: true }` (CastError en billing/provisioning), `correlationId: { poison: true }` (agregador) y Mailpit detenido (notification). Un consumidor nuevo se prueba igual: un payload que haga fallar el cast dentro de su efecto, y se observa el reintento + la DLQ.
+- **Seguro de reprocesar:** un mensaje en la DLQ cuyo efecto es idempotente (billing/provisioning/agregador usan `runOnce`; notification retoma `PENDING`/`FAILED`). Se re-publica el `value` original al topic de origen y el consumidor lo vuelve a procesar. Un evento ya en `processed_events` se descarta.
+- **Requiere intervención:** un mensaje que sigue fallando técnicamente (vuelve a la DLQ), un evento de activación inexistente (el agregador lo marca como procesado y lo descarta; hay que corregir el desalineo Mongo/Kafka) y cualquier fallo de la publicación a la DLQ (el consumidor se detiene sin confirmar el offset: reiniciar el servicio).
+- **Estado de la notificación:** `notifications` tiene `status` `PENDING`/`SENT`/`FAILED`. Un `SENT` es un duplicado y se ignora; `PENDING`/`FAILED` se retoman. Un envío fallido deja `FAILED` con `error` y el evento en `activation.events.dlq`.
+- **Estado de las DLQ:** `activation.requested.dlq`, `billing.events.dlq`, `provisioning.events.dlq` y `activation.events.dlq`, creadas por `docker/create-topics.sh`. Varios grupos comparten topic: el header `x-dlq-consumer-group` dice cuál falló. `crm-analytics` consume los mismos topics de negocio y **no** las DLQ.
+- **Estado de la verificación:** `pnpm dlq:probe`, `pnpm smoke`, `pnpm ws:probe` e `pnpm idempotency:probe` verdes; build y lint de todo lo tocado sin errores.
 
 ### 4. crm-analytics
 
@@ -534,19 +578,20 @@ Cada incremento se trabaja en una sesión distinta:
 - **Mensaje inválido:** un JSON malformado puede fallar antes del handler; la prueba de DLQ debe usar un fallo técnico reproducible.
 - **Sin UI para CRM/loyalty/DLQ:** la observación es Mongo, logs y Kafka UI.
 - **Una sola instancia de activation-api:** el WebSocket sigue sin adapter; el escalado del escenario 4 es solo de billing.
-- **Sin tests de integración automatizados:** el helper de idempotencia tiene tests unitarios, pero la atomicidad real de Mongo, los offsets y los topics se verifican con `smoke`, `ws:probe` e `idempotency:probe`.
+- **Sin tests de integración automatizados:** el helper de idempotencia y el reintento/DLQ tienen tests unitarios, pero la atomicidad real de Mongo, los offsets y los topics se verifican con `smoke`, `ws:probe`, `idempotency:probe` y `dlq:probe`.
 - **Publicación sin outbox:** la idempotencia evita duplicados, no pérdidas por crash entre commit y publish.
 
 ## Handoff
 
-- **Estado del repo:** Fase 1 + Fase 2 completas y verificadas; Fase 3 con los **incrementos 1 y 2 completos** (idempotencia en billing, provisioning y `activation-api`). Incrementos 3–6 solo en plan.
-- **Línea base:** `docker compose up -d --build`, `pnpm smoke`, `pnpm ws:probe` e `pnpm idempotency:probe` verdes; UI en <http://localhost:5173>, Kafka UI en <http://localhost:8080>, Mailpit en <http://localhost:8025>.
+- **Estado del repo:** Fase 1 + Fase 2 completas y verificadas; Fase 3 con los **incrementos 1, 2 y 3 completos** (idempotencia en billing, provisioning y `activation-api`; reintentos con backoff y DLQ en los cuatro consumidores). Incrementos 4–6 solo en plan.
+- **Línea base:** `docker compose up -d --build`, `pnpm smoke`, `pnpm ws:probe`, `pnpm idempotency:probe` y `pnpm dlq:probe` verdes; UI en <http://localhost:5173>, Kafka UI en <http://localhost:8080>, Mailpit en <http://localhost:8025>.
 - **Nuevo en el incremento 1:** `libs/kafka-toolkit` (`processed_events`, `runOnce` transaccional, `hasProcessed`, `KafkaToolkitModule`), wiring en billing y provisioning, `pnpm idempotency:probe`, 5 tests unitarios en la librería, `@poc/kafka-toolkit` en el `Dockerfile` y en los manifiestos de los workspaces.
 - **Nuevo en el incremento 2:** `activation-api` usa el mismo toolkit: `activation_api.processed_events`, `runOnce` envolviendo el efecto de la saga (`activations` con `{ session }`) y publicación de snapshots + resultado después del commit. `pnpm idempotency:probe` pasa a 8 escenarios (4 de billing/provisioning + 4 del agregador: resultados felices, fallo, `BillingAccountCancelled` y resultado tardío) y verifica también los índices en `activation_api`.
-- **Limitaciones que siguen:** no hay reintentos ni DLQ (incremento 3), la notificación queda `FAILED` sin reintento si falla SMTP, no existe `crm-analytics` y los escenarios 3–5 no están armados. Un crash entre commit y publish pierde el resultado (outbox, Fase 4).
+- **Nuevo en el incremento 3:** `retry.ts` y `dlq.ts` puros + `DlqPublisherService` + `KafkaConsumerGuard` en `@poc/kafka-toolkit` (17 tests); los cuatro consumidores envuelven su handler con el guard; la notificación retoma `PENDING`/`FAILED` y relanza el fallo de envío; `pnpm dlq:probe` con 4 escenarios. La DLQ conserva key/value/headers y agrega `x-dlq-*`; un mensaje en la DLQ no queda en `processed_events`.
+- **Limitaciones que siguen:** no existe `crm-analytics`, `loyalty` ni los escenarios 3–5; un crash entre commit y publish pierde el resultado (outbox, Fase 4); si la publicación a la DLQ falla, el consumidor se detiene sin confirmar el offset hasta reiniciar; el reproceso desde la DLQ es manual.
 - **Cómo probar el duplicado:** `pnpm idempotency:probe` reenvía el mismo sobre con el mismo `eventId` y compara topics, Mongo y offsets. Manual: `docker compose exec mongo mongosh` sobre `billing.processed_events`, `provisioning.processed_events` y `activation_api.processed_events`, y `docker compose logs activation-api | Select-String descartado`.
-- **Cómo probar la DLQ:** inyectar un fallo técnico reproducible en un consumidor y observar los reintentos y `<topic>.dlq`. El mecanismo definitivo se decide en el incremento 3.
-- **Próximo paso:** incremento 3 — Reintentos con backoff (1s/2s/4s) y DLQ por topic, reutilizando el patrón de `@poc/kafka-toolkit` y cuidando que la DLQ no marque el evento como procesado.
+- **Cómo probar la DLQ:** `pnpm dlq:probe` inyecta fallos técnicos reproducibles y verifica reintentos, `<topic>.dlq`, headers, offsets y reproceso. Manual: `docker compose logs -f billing-service provisioning-service activation-api notification-service | Select-String "KafkaConsumerGuard"` y Kafka UI.
+- **Próximo paso:** incremento 4 — `crm-analytics`, un consumidor nuevo que use `KafkaConsumerGuard` desde el principio y guarde cada evento una sola vez en `event_log`.
 - **Mantenimiento del plan:** cada sesión actualiza la sección de su incremento con lo implementado, las decisiones tomadas y el DoD verificado; luego actualiza este handoff y `AGENTS.md`.
 
 ## Referencias
