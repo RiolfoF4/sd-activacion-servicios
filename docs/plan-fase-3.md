@@ -436,15 +436,17 @@ Cada incremento se trabaja en una sesión distinta:
 - `docker compose up -d --build` → `crm-analytics-service` `running`; el grupo `crm-analytics-svc` aparece en Kafka UI con sus 12 particiones (4 topics × 3) y lag 0.
 - Índices reales en `crm_analytics.event_log`: `eventId_unique` (unique), `correlationId_lookup`, `correlationId_trace`.
 - `pnpm crm:probe` → **verde, 6 escenarios**:
-  - **Camino feliz** (`act-019ba9`): `ActivationRequested > BillingAccountCreated > ProvisioningCompleted > ActivationCompleted`, cada uno **exactamente una vez** y con el mismo `correlationId`.
-  - **Camino fallido** (`act-b8977c`): `ActivationRequested > BillingAccountCreated > ProvisioningFailed > ActivationFailed > BillingAccountCancelled`, 5 eventos, cada uno una vez.
-  - **Traza por `correlationId`:** la consulta ordenada por `occurredAt`/`receivedAt` reconstruye la historia de la saga (`occurredAt`: `04:02:54.869Z` → `04:02:56.141Z`).
-  - **Replay:** con los offsets reseteados a `earliest` y el servicio vuelto a levantar, `event_log` quedó en **392 documentos antes y 392 después**, con **184 duplicados descartados** en el log; ningún `eventId` aparece dos veces en la colección.
+  - **Camino feliz** (`act-b2b5e1`): `ActivationRequested > BillingAccountCreated > ProvisioningCompleted > ActivationCompleted`, cada uno **exactamente una vez** y con el mismo `correlationId`.
+  - **Camino fallido** (`act-3dc38d`): `ActivationRequested > BillingAccountCreated > ProvisioningFailed > ActivationFailed > BillingAccountCancelled`, 5 eventos, cada uno una vez.
+  - **Traza por `correlationId`:** la consulta ordenada por `occurredAt`/`receivedAt` reconstruye la historia de la saga (`occurredAt`: `04:46:15.307Z` → `04:46:18.066Z`).
+  - **Replay:** el probe resetea los offsets del grupo a `earliest` (**verificando que el reset quedó aplicado**), levanta el servicio y **espera a que el replay termine** (lag 0 en las 12 particiones + los descartes en el log del container) antes de medir. Resultado: **529 documentos antes y 529 después**, **620 duplicados descartados**, 0 eventos nuevos y ningún `eventId` repetido.
   - **No publica:** los log-end-offsets de los 4 topics de negocio no se movieron durante el replay.
-  - **Fallo técnico → DLQ:** un `BillingAccountCreated` con `occurredAt: { poison: true }` (CastError de Mongoose) terminó en `billing.events.dlq` en 19 590 ms con `x-dlq-consumer-group = crm-analytics-svc`, `x-dlq-attempts = 4` y el `reason` real; **no** quedó en `event_log` y un evento válido posterior en la misma partición se registró normal.
+  - **Fallo técnico → DLQ:** un `BillingAccountCreated` con `occurredAt: { poison: true }` (CastError de Mongoose) terminó en `billing.events.dlq` en 13 440 ms con `x-dlq-consumer-group = crm-analytics-svc`, `x-dlq-attempts = 4` y el `reason` real; **no** quedó en `event_log` y un evento válido posterior en la misma partición se registró normal.
   - **Grupo en Kafka:** `crm-analytics-svc` suscrito exactamente a los 4 topics de negocio (ninguna DLQ), 12 particiones, lag 0.
+- **El probe es reentrante:** se puede correr varias veces seguidas. La segunda corrida vuelve a resetear los offsets y a reprocesar todo el historial (corrida 1: 519 → 519 docs; corrida 2: 529 → 529 docs; las dos verdes).
+- **Los mensajes que no quedan en `event_log` son los envenenados a propósito:** con 619 mensajes en los topics había 520 documentos; la diferencia son 8 mensajes que el servicio rechaza (5 `BillingFailed` del `dlq:probe` con `correlationId` inválido y 3 `BillingAccountCreated` del `crm-probe` con `occurredAt` inválido, que van a la DLQ) y ~91 re-publicaciones del mismo `eventId` que el índice único descarta. No hay eventos perdidos.
 - Regresión: `pnpm smoke`, `pnpm ws:probe`, `pnpm idempotency:probe` y `pnpm dlq:probe` siguen verdes con el servicio nuevo en el stack (el `dlq:probe` mantiene sus 4 escenarios: DLQ de billing/provisioning en 13 631 ms, del agregador con `x-dlq-error-name = CastError`, notification con Mailpit caído y **0** entradas de DLQ en los fallos de negocio).
-- Estado final de la colección después de todas las corridas: `event_log` con **443 documentos y 443 `eventId` distintos** (0 duplicados).
+- Estado final de la colección después de todas las corridas: `event_log` con **0 `eventId` repetidos** en todas las corridas.
 
 **Verificación / DoD:**
 
@@ -454,6 +456,10 @@ Cada incremento se trabaja en una sesión distinta:
 - [x] `crm-analytics` no publica: el flujo, `pnpm smoke` y `pnpm ws:probe` no cambian.
 - [x] `docker compose up -d --build` lo levanta con el resto; Kafka UI muestra su grupo.
 - [x] Build y lint de la app nueva pasan.
+
+> **Corrección del probe (2026-12-02):** la primera versión del `crm-probe` chequeaba el log del container apenas levantaba el servicio, sin esperar a que terminara el replay. Era una carrera y el probe fallaba de forma intermitente aunque la app estuviera bien. Ahora el escenario 4 (a) resetea los offsets con la API de admin de kafkajs y **verifica** que el reset quedó aplicado (si no, reintenta y falla con diagnóstico), (b) **espera** a que el grupo termine de reprocesar (lag 0 en las 12 particiones y los descartes en el log) y (c) asserta el **invariante** —nada duplicado, nada perdido, cada `eventId` previo sigue estando una vez—, que es el assert duro. El conteo de líneas del log pasó a ser parte de la espera, no un assert dependiente del timing. El diagnóstico de un timeout dice qué particiones quedaron atrás, los offsets confirmados y cuántos descartes hay en el log.
+>
+> La app no se tocó: el problema era del probe. Se comprobó que los únicos mensajes sin documento en `event_log` son los envenenados que van a la DLQ a propósito.
 
 **Conceptos para aprender:**
 
