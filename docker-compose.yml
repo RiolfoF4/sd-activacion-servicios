@@ -12,6 +12,7 @@
 #   billing-service      → consume ActivationRequested y activation.events; crea y cancela la cuenta
 #   provisioning-service → consume ActivationRequested y aprovisiona la línea
 #   notification-service → consume activation.events y manda el email
+#   crm-analytics-service→ consume los 4 topics de negocio y guarda event_log
 #   demo-ui              → build de Vite servido por nginx (puerto 5173)
 #
 # Uso: docker compose up -d --build
@@ -285,7 +286,37 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # 8. DEMO UI (build de Vite servido por nginx)
+  # 8. CRM-ANALYTICS (consumidor de auditoría: solo registra eventos)
+  # ---------------------------------------------------------------------------
+  # Consume los 4 topics de negocio con su propio grupo (fan-out: cada grupo
+  # recibe su propia copia de cada mensaje) y guarda cada evento una sola vez
+  # en `crm_analytics.event_log`. NO publica nada, NO expone HTTP y NO toca
+  # las bases de los demás servicios.
+  crm-analytics-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP: crm-analytics-service
+    environment:
+      KAFKA_BROKERS: kafka:19092
+      KAFKA_CLIENT_ID: crm-analytics-svc
+      KAFKA_GROUP_ID: crm-analytics-svc
+      MONGO_URI: "mongodb://mongo:27017/crm_analytics?replicaSet=rs0&directConnection=true"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      mongo:
+        condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
+    init: true
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # 9. DEMO UI (build de Vite servido por nginx)
   # ---------------------------------------------------------------------------
   # Origen para el navegador: http://localhost:5173 (el mismo puerto que usa
   # Vite en desarrollo y el que permite el CORS de activation-api).
