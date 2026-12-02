@@ -35,6 +35,7 @@ COPY apps/provisioning-service/package.json ./apps/provisioning-service/
 COPY apps/notification-service/package.json ./apps/notification-service/
 COPY apps/demo-ui/package.json ./apps/demo-ui/
 COPY libs/contracts/package.json ./libs/contracts/
+COPY libs/kafka-toolkit/package.json ./libs/kafka-toolkit/
 
 RUN pnpm install --frozen-lockfile
 

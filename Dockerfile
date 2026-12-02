@@ -36,6 +36,7 @@ COPY apps/provisioning-service/package.json ./apps/provisioning-service/
 COPY apps/notification-service/package.json ./apps/notification-service/
 COPY apps/demo-ui/package.json ./apps/demo-ui/
 COPY libs/contracts/package.json ./libs/contracts/
+COPY libs/kafka-toolkit/package.json ./libs/kafka-toolkit/
 
 RUN pnpm install --frozen-lockfile
 
@@ -47,11 +48,13 @@ RUN test -n "$APP" || (echo "Falta el build arg APP (activation-api | billing-se
 COPY apps ./apps
 COPY libs ./libs
 
-# 1. contracts primero: las apps lo importan y necesitan su dist/.
+# 1. contracts y kafka-toolkit primero: las apps los importan y necesitan su dist/.
 # 2. La app concreta.
 # 3. pnpm deploy: arma /deploy con dist/, package.json y node_modules de
-#    producción (incluye @poc/contracts como dependencia del workspace).
+#    producción (incluye @poc/contracts y @poc/kafka-toolkit como dependencias
+#    del workspace).
 RUN pnpm --filter @poc/contracts build \
+ && pnpm --filter @poc/kafka-toolkit build \
  && pnpm --filter "@poc/${APP}" build \
  && pnpm --filter "@poc/${APP}" --prod deploy /deploy
 

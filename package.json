@@ -12,9 +12,12 @@
   "private": true,
   "scripts": {
     "smoke": "node scripts/smoke-test.mjs",
-    "ws:probe": "node scripts/ws-probe.mjs"
+    "ws:probe": "node scripts/ws-probe.mjs",
+    "idempotency:probe": "node scripts/idempotency-probe.mjs"
   },
   "devDependencies": {
+    "kafkajs": "^2.2.4",
+    "mongodb": "^7.0.0",
     "socket.io-client": "^4.8.4"
   }
 }
