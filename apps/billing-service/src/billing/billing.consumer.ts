@@ -12,11 +12,11 @@ import {
   type ActivationRequestedPayload,
   type Envelope,
 } from '@poc/contracts';
+import type { ProcessedEventMetadata } from '@poc/kafka-toolkit';
 import { BillingService } from './billing.service';
 
 type ActivationResultPayload =
-  | ActivationCompletedPayload
-  | ActivationFailedPayload;
+  ActivationCompletedPayload | ActivationFailedPayload;
 
 @Controller()
 export class BillingConsumer {
@@ -29,8 +29,13 @@ export class BillingConsumer {
     @Payload() envelope: Envelope<ActivationRequestedPayload>,
     @Ctx() rawContext: unknown,
   ): Promise<void> {
-    this.logReceived(envelope, rawContext);
-    await this.billingService.handleActivationRequested(envelope);
+    const metadata = this.logReceived(
+      envelope,
+      rawContext,
+      TOPICS.activationRequested,
+    );
+
+    await this.billingService.handleActivationRequested(envelope, metadata);
   }
 
   @EventPattern(TOPICS.activationEvents)
@@ -38,9 +43,11 @@ export class BillingConsumer {
     @Payload() envelope: Envelope<ActivationResultPayload>,
     @Ctx() rawContext: unknown,
   ): Promise<void> {
-    this.logReceived(envelope, rawContext);
+    this.logReceived(envelope, rawContext, TOPICS.activationEvents);
 
     if (envelope.eventType !== 'ActivationFailed') {
+      // Los tipos que billing no atiende no se registran como procesados: el
+      // registro cubre solo lo que este servicio ejecuta.
       this.logger.log(
         `Evento ${envelope.eventType} ignorado por billing (activación=${envelope.correlationId})`,
       );
@@ -48,15 +55,24 @@ export class BillingConsumer {
     }
 
     // El evento es ActivationFailed, así que el payload es el de esa variante.
+    const metadata = this.buildMetadata(
+      envelope as Envelope<ActivationFailedPayload>,
+      rawContext,
+      TOPICS.activationEvents,
+    );
+
     await this.billingService.handleActivationFailed(
       envelope as Envelope<ActivationFailedPayload>,
+      metadata,
     );
   }
 
+  // Loguea la recepción y devuelve los metadatos que usa la idempotencia.
   private logReceived(
     envelope: Envelope<unknown>,
     rawContext: unknown,
-  ): void {
+    topic: string,
+  ): ProcessedEventMetadata {
     // Nest 12 tipa @EventPattern y exige que los parámetros extra del handler
     // sean "unknown"; el contexto real sigue siendo un KafkaContext.
     const context = rawContext as KafkaContext;
@@ -66,5 +82,26 @@ export class BillingConsumer {
     this.logger.log(
       `${envelope.eventType} recibido (activación=${envelope.correlationId}, eventId=${envelope.eventId}, key=${key}, partition=${context.getPartition()}, offset=${message.offset})`,
     );
+
+    return this.buildMetadata(envelope, rawContext, topic);
+  }
+
+  private buildMetadata(
+    envelope: Envelope<unknown>,
+    rawContext: unknown,
+    topic: string,
+  ): ProcessedEventMetadata {
+    const context = rawContext as KafkaContext;
+    const message = context.getMessage();
+
+    return {
+      eventId: envelope.eventId,
+      eventType: envelope.eventType,
+      topic,
+      correlationId: envelope.correlationId,
+      customerId: envelope.customerId,
+      partition: context.getPartition(),
+      offset: message.offset,
+    };
   }
 }
