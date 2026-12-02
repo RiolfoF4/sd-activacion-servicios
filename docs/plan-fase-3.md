@@ -1,9 +1,9 @@
 # Plan de Fase 3 — Robusta
 
-**Estado:** incrementos 1, 2, 3, 4 y 5 completos — incremento 6 en plan
+**Estado:** **completa** — incrementos 1, 2, 3, 4, 5 y 6 verificados (2026-12-02)
 **Fase:** 3
 **Línea base:** Fase 2 completa y verificada (2026-12-01); `pnpm smoke` y `pnpm ws:probe` verdes.
-**Próximo incremento:** 6 — cierre de Fase 3 (`pnpm phase3:probe` + estado final del README y de `AGENTS.md`).
+**Próximo paso:** Fase 4 opcional (outbox transaccional, Schema Registry, OpenTelemetry). No está planificada en este archivo.
 **Fuente de verdad:** este archivo. Cada sesión actualiza su sección, el handoff y `AGENTS.md`.
 
 ## Alcance
@@ -48,7 +48,7 @@ Cada incremento se trabaja en una sesión distinta:
 | `loyalty` | App real `apps/loyalty-service`, perfil Compose `loyalty`, grupo nuevo | Escenario 5 de la spec; no arranca en el `up` normal. |
 | DLQ en la demo | Script/probe repetible; sin opción en la UI | No contamina el contrato de negocio. |
 | Escenarios 3–5 | README + handoff del incremento 5; sin doc aparte | Menos documentación que mantener; el README ya es el punto de entrada. |
-| Aceptación | `pnpm phase3:probe` separado de `smoke` | `smoke` sigue enfocado en el flujo 1–2; la verificación de duplicados y DLQ es repetible. |
+| Aceptación | `pnpm phase3:probe` separado de `smoke`; la aceptación completa es la **suma** de los probes | `smoke` sigue enfocado en el flujo 1–2; la verificación de duplicados y DLQ es repetible. `phase3:probe` es el resumen rápido y dirigido; el replay pesado queda en `crm:probe`, que se corre aparte. |
 
 ## Incrementos
 
@@ -592,6 +592,8 @@ Cada incremento se trabaja en una sesión distinta:
 
 ### 6. Cierre de Fase 3
 
+**Estado:** completado (2026-12-02).
+
 **Objetivo:** que la fase sea demostrable y repetible desde cero, y que el repo lo refleje. La aceptación de Fase 3 no puede depender de pasos manuales no documentados.
 
 **Contexto mínimo:**
@@ -629,39 +631,89 @@ Cada incremento se trabaja en una sesión distinta:
 - ¿Cuánto detalle va en README y cuánto en AGENTS.md para no duplicar?
 - ¿Se agrega algún comando de reset o de ayuda a la demo?
 
+**Decisiones tomadas (2026-12-02):**
+
+| Pregunta | Elección | Por qué |
+|---|---|---|
+| Cómo se inyecta y consume el duplicado | El probe re-publica el **sobre original** (mismo `eventId`, misma key) con KafkaJS y después compara topics, Mongo, Mailpit y `processed_events` | Es la reentrega real que hace Kafka: no simula nada y no toca código de producción. Publicar un evento nuevo con el mismo contenido no probaría idempotencia. |
+| Qué asserts exactos hacen falta | Duplicado: 1 cuenta, 1 orden, 1 notificación, 1 email, historial y `updatedAt` sin cambios, 1 `BillingAccountCreated`/`ProvisioningCompleted`/`ActivationCompleted`, 1 fila por `eventId` en `processed_events` y en `event_log`. DLQ: headers `x-dlq-*` completos, `attempts = 4`, ≥7 s, 0 filas en `processed_events`, y un evento válido posterior en la misma partición que sí se procesa. Negocio: `FAILED` con 1 `BillingFailed` y **0** entradas en las 4 DLQ | Cada assert mira un efecto observable en un servicio distinto, así que un falso positivo (contar la copia del propio probe, por ejemplo) no puede pasar inadvertido. |
+| ¿Stack limpio o stack usado? | **Los dos.** El probe es **dirigido**: no reproduce el historial, solo publica lo que necesita | Un probe que reprocesa todo el historial es lento en un stack con historia (minutos) y depende del timeout. Uno dirigido corre en ~1 min y da el mismo veredicto en un stack recién creado y en uno con cientos de mensajes. |
+| Cómo se prueba que la reentrega ya se procesó | Con un **canario**: una activación real con el **mismo `customerId`** (misma key → misma partición) publicada *después* de las reentregas | El consumidor confirma los offsets **por lote**: un offset avanzado no prueba que el handler terminó. Kafka consume una partición en orden, así que cuando los efectos del canario se ven, las reentregas ya se procesaron. Es la prueba concluyente. |
+| Cómo se evita contar la copia del propio probe | El probe anota `topic:partition:offset` de cada mensaje que publica y excluye esos offsets al contar | El mensaje re-publicado es un mensaje real del topic: contarlo como "el consumidor publicó dos veces" es un falso positivo (pasó en la primera corrida). |
+| ¿`phase3:probe` incluye `crm:probe`? | **No.** La aceptación completa de Fase 3 es la **suma** de los probes; `phase3:probe` es el resumen rápido y dirigido | `crm:probe` hace el replay pesado: reprocesa todo el historial y cada poison acumulado le suma ~7 s de reintentos (con 29 poisons: 3–5 min). Encadenarlo dentro del probe de cierre duplicaría el trabajo y rompería el criterio de "todo en menos de 15 minutos". Cada probe se puede correr y leer por separado, que además es más útil para debuggear. |
+| Reutilización de helpers | Nueva `scripts/lib/probe-kit.mjs` con la libreta compartida (API, Kafka, Mongo, esperas, escaneo de topics con headers `x-dlq-*`) | El probe nuevo la usa. Los probes de los incrementos 1–4 conservan sus copias locales: pertenecen a incrementos cerrados y tocarlos agregaría riesgo sin valor para el cierre. |
+| Poison del escenario de DLQ | `planId: { poison: true }` en `activation.requested` (CastError de Mongoose) | Es el mismo fallo reproducible que usa `dlq:probe`, y **no** rompe a CRM (que lo registra sin reintentar), así que no empeora el replay de CRM. |
+| Timeout de `crm:probe` | Sube de 120 s a **600 s** (`CRM_PROBE_TIMEOUT_MS`) y el probe imprime el **censo de poisons** | El replay reprocesa todo el historial y cada mensaje envenenado vuelve a pagar los 3 reintentos (1s/2s/4s). Con 29 poisons acumulados el replay tarda 3–5 min: el probe se caía por timeout aunque todos sus asserts fueran verdes. Con el censo, el operador entiende por qué tardó. |
+| ¿Cuánto detalle en README y cuánto en AGENTS.md? | README = el detalle (estado, arquitectura con CRM y loyalty, tabla de consumidores por topic, qué cubre cada probe, comandos exactos de los escenarios 3–5, límites). AGENTS.md = el resumen operativo para el que llega después | Es la decisión de fase: el README es la entrada del repo y `AGENTS.md` no debe duplicar los bloques largos. |
+| ¿Se agrega algún comando de reset o de ayuda? | No. El README documenta el reset del replay de loyalty (borrar el grupo **antes** de dropear la base) y el caso borde de "el grupo no existe" | Un script de reset agregaría una superficie más que mantener para algo que se usa una vez por corrida de demo. |
+
+**Implementado:**
+
+- `scripts/lib/probe-kit.mjs` (nuevo): `createProbeKit({ prefix, apiUrl, kafkaBrokers, timeoutMs, pollMs })` devuelve `fail`/`check`/`sleep`/`waitUntil`/`waitUntilOrFail`, el cliente Kafka con `scanTopic` (que siempre interpreta los headers `x-dlq-*`), `publish`/`republishRaw`, `waitForCommittedOffset` y los helpers de API (`waitForApi`, `createActivation`, `getActivation`, `waitForStatus`). Suma `safeDetails`/`formatDetails` para que un error con referencias circulares no tape el mensaje real.
+- `scripts/phase3-probe.mjs` (nuevo): 3 escenarios dirigidos.
+  - **Escenario 1 — reentrega sin duplicados:** crea una activación real, re-publica los sobres originales de `ActivationRequested`, `BillingAccountCreated` y `ActivationCompleted` (mismo `eventId`, misma key), y después publica el **canario**. Compara antes/después: 1 cuenta en `billing.billing_accounts`, 1 orden en `provisioning.provisioning_orders`, 1 notificación, **1** email en Mailpit, historial y `updatedAt` sin cambios, 1 resultado por evento en los topics, 1 fila por `eventId` en `processed_events` (billing, provisioning y `activation_api`) y en `crm_analytics.event_log`. Excluye del conteo los offsets que el propio probe publicó.
+  - **Escenario 2 — fallo técnico a la DLQ:** publica un `ActivationRequested` con `planId: { poison: true }` y espera a que aparezca en `activation.requested.dlq` para los grupos `billing-svc` y `provisioning-svc`, con los headers `x-dlq-*` (motivo, error, origen, grupo, `attempts = 4`, `eventId`, `eventType`) y **≥7 s** de espera acumulada (1s+2s+4s). Verifica que el `eventId` **no** quedó en `processed_events` y que un mensaje válido publicado después en la misma partición se procesa normal (la partición no quedó bloqueada).
+  - **Escenario 3 — fallo de negocio sin DLQ:** `simulateFailure=billing` termina `FAILED` con exactamente 1 `BillingFailed` y **0** entradas en las 4 DLQ.
+  - Imprime un resumen por escenario con su duración y un JSON final con los conteos.
+- `package.json`: script raíz `phase3:probe`.
+- `scripts/crm-probe.mjs`: timeout por defecto 120 s → **600 s**, censo de poisons (`crmPoisonReason` + `countCrmPoison`) impreso antes de empezar y incluido en el diagnóstico de timeout del replay.
+- `README.md`: reescrito al estado de Fase 3 completa — estado, arranque, tabla de probes con qué verifica cada uno y cuánto tarda, criterios de "la aceptación completa es la suma de los probes", escenarios 3–5 con los comandos exactos (incluido el reset del replay con el orden correcto y el caso borde del grupo inexistente), arquitectura (mermaid + tabla de topics y consumidores), desarrollo local, configuración, decisiones y límites (outbox, email at-least-once, reproceso manual de DLQ, una sola instancia de `activation-api`, `event_log` y `points_awards` sin TTL, lag 0 ≠ "terminó", roadmap de Fase 4).
+- `AGENTS.md`: estado del repo (Fase 1 + 2 + 3 completas), el comando `phase3:probe` y los nuevos, los gotchas del cierre (canario en vez de offset, no contar la copia propia, censo de poisons, lag 0 ≠ terminó) y una sección de limitaciones y próximo paso (Fase 4 opcional).
+
+**Verificación (2026-12-02):**
+
+- `pnpm phase3:probe` → **verde, 3 escenarios**, en los dos estados del stack:
+  - **Stack usado** (cientos de mensajes, ~29 poisons, `event_log` con 947 documentos, logs de container de MB): 3 reentregas → 0 duplicados, 1 email, historial de 4 entradas; DLQ de billing en 12 210 ms y de provisioning en 19 130 ms; fallo de negocio `FAILED` con 0 entradas en las DLQ. **Total: 61 s.**
+  - **Stack limpio** (`docker compose down` + `docker compose up -d --build`): mismos 3 escenarios verdes. **Total: 64 s.**
+- `pnpm crm:probe` → **verde** con el timeout nuevo: en el stack limpio el censo dijo `1 mensajes que CRM no puede procesar (billing.events: 1) ... suman al menos ~7 s` y el replay dejó **80 documentos antes y 80 después** (93 duplicados descartados), 0 eventos nuevos y los log-end-offsets de los 4 topics de negocio sin moverse. En el stack usado (947 documentos, 19 poisons) el replay también fue verde.
+- **Los seis probes, en el stack limpio** (`docker compose down` + `docker compose up -d --build`): `smoke` **verde** (2 escenarios: `ACTIVE` con email y `FAILED` con compensación y email) en 6,9 s; `ws:probe` **verde** (CORS + orden de snapshots `PENDING → IN_PROGRESS → terminal` en los dos escenarios) en 11,7 s; `idempotency:probe` **verde, 8 escenarios** en 127,5 s; `dlq:probe` **verde, 4 escenarios** en 266,6 s (DLQ de billing 12 519 ms, de provisioning 18 730 ms, del agregador 12 055 ms y de notification 62 880 ms con el reproceso manual que manda **1** email); `crm:probe` **verde, 6 escenarios** en 378,9 s; `phase3:probe` **verde, 3 escenarios** en 63,6 s. **Total: ~8 min** (muy por debajo del criterio de 15 min).
+- **Los escenarios 1–5, ejecutados y observados sobre el stack limpio:**
+  - **1 y 2 (vía `pnpm smoke`):** camino feliz `ACTIVE` con 4 eventos y email "Tu servicio está activo (...)"; fallo de provisioning `FAILED` con 5 eventos (incluida la compensación `BillingAccountCancelled`) y email de error.
+  - **3 (servicio caído):** con `notification-service` detenido, el grupo `notification-svc` mostró **LAG 1 en cada una de las 3 particiones** de `activation.events` (3 en total); al levantarlo, el lag bajó a 0 y llegó **1 email por cliente** (3 emails, sin duplicados).
+  - **4 (escalado):** con `--scale billing-service=2` el grupo `billing-svc` mostró **2 miembros con 3 particiones cada uno** (las 6 de `activation.requested` + `activation.events`); las 3 activaciones con `customerId` distintos terminaron **ACTIVE** con el historial completo y **1** documento en `billing.billing_accounts` cada una. Al volver a `--scale billing-service=1`, el único consumidor recuperó las 6 particiones.
+  - **5 (replay):** con el grupo `loyalty-svc` nuevo y la base vacía, loyalty leyó **todo** el historial retenido de `activation.events` (lag 0 en las 3 particiones) y dejó **16 premios para 16 activaciones distintas**, exactamente los 16 `ActivationCompleted` que registró notification. El log mostró `Puntos ya otorgados, duplicado descartado` para la reentrega que dejó el `dlq:probe`.
+- **El reset del replay, ejecutado con el bloque del README y con el orden correcto** (parar → esperar `Consumer group 'loyalty-svc' has no active members.` → borrar el grupo → dropear la base → levantar): el `--delete` respondió `Deletion of requested consumer groups ('loyalty-svc') was successful.`; el replay volvió a trabajar y el conteo se **estabilizó en 16** (16 → 8 s → 16) con lag 0 en las 3 particiones.
+- **El caso borde del grupo inexistente, verificado:** repetir el `--delete` sobre un grupo ya borrado responde `Error: Deletion of some consumer groups failed: * Group 'loyalty-svc' could not be deleted due to: ... GroupIdNotFoundException: The group id does not exist.` y el `--describe` responde `... GroupIdNotFoundException: Group loyalty-svc not found.` No es un problema: los offsets ya estaban borrados y se sigue adelante. **Ojo:** el texto exacto depende de la versión de Kafka; el README muestra la salida real de este repo.
+- `docker compose down` + `docker compose up -d --build` → **90 s**: kafka/mongo/mailpit `healthy`, `kafka-init`/`mongo-init` `exited (0)`, las 5 apps Nest `running`, `demo-ui` `healthy`, `crm-analytics-service` presente y `loyalty-service` **solo** con `--profile loyalty`.
+- **Ojo con `docker compose down` y el perfil:** el container de loyalty **sobrevive** al `down` sin perfil (Compose no lo ve sin `--profile loyalty`), así que sigue corriendo contra el Kafka y el Mongo nuevos. Para un stack realmente limpio: `docker compose --profile loyalty rm -sf loyalty-service`.
+- **Lints y builds:** `lint` (oxlint `--type-aware`) verde en las 7 apps y en `kafka-toolkit`; `@poc/contracts` no tiene script `lint` (su equivalente es `check`, que pasa); `pnpm --filter @poc/kafka-toolkit test` → **17/17** tests; `pnpm --filter @poc/demo-ui build` → verde; el `docker compose up -d --build` compila contratos, toolkit y las 5 apps sin errores.
+
 **Verificación / DoD:**
 
-- `pnpm phase3:probe` verde en un stack limpio y en uno ya usado.
-- `docker compose down` + `docker compose up -d --build`: kafka/mongo/mailpit healthy, init jobs exited (0), las apps corriendo, `demo-ui` healthy y `crm-analytics` presente; loyalty solo con perfil.
-- Escenarios 1–5 ejecutados y observados; 3–5 documentados en el README; duración total <15 min.
-- `pnpm smoke` y `pnpm ws:probe` verdes.
-- README, AGENTS.md y este plan reflejan la Fase 3; no queda texto que diga "Fase 3 sin plan" ni "sin reintentos/DLQ".
-- Build y lint de las apps tocadas pasan.
+- [x] `pnpm phase3:probe` verde en un stack limpio y en uno ya usado.
+- [x] `docker compose down` + `docker compose up -d --build`: kafka/mongo/mailpit healthy, init jobs exited (0), las apps corriendo, `demo-ui` healthy y `crm-analytics` presente; loyalty solo con perfil.
+- [x] Escenarios 1–5 ejecutados y observados; 3–5 documentados en el README; duración total <15 min.
+- [x] `pnpm smoke` y `pnpm ws:probe` verdes.
+- [x] README, AGENTS.md y este plan reflejan la Fase 3; no queda texto que diga "Fase 3 sin plan" ni "sin reintentos/DLQ".
+- [x] Build y lint de las apps tocadas pasan.
 
 **Conceptos para aprender:**
 
-- Prueba de aceptación vs prueba unitaria.
-- Verificación repetible de idempotencia y DLQ.
-- Documentación como parte del DoD.
+- Prueba de aceptación vs prueba unitaria: el probe no prueba una función, prueba una propiedad del sistema completo.
+- Verificación repetible de idempotencia y DLQ: por qué una prueba dirigida es más útil que una que reprocesa todo.
+- Por qué "el offset avanzó" no es una prueba, y cómo reemplazarla con un orden real (canario).
+- Documentación como parte del DoD: el README es la primera puerta del repo.
 - Arranque limpio y diferencia entre "funciona en mi stack" y "funciona desde cero".
 
 **Handoff final:**
 
-- Estado final del repo y comandos de aceptación.
-- Limitaciones conocidas y candidatos de Fase 4.
-- Qué se puede mostrar en la demo y qué no.
+- **Estado final del repo:** Fase 1 + Fase 2 + Fase 3 completas y verificadas. Los seis comandos de aceptación (`smoke`, `ws:probe`, `idempotency:probe`, `dlq:probe`, `crm:probe`, `phase3:probe`) verdes; `phase3:probe` es el resumen de Fase 3 y tarda ~1 min en stack limpio y usado.
+- **Qué se puede mostrar en la demo:** el camino feliz con email y actualización en vivo por WebSocket, el fallo de negocio con compensación (`BillingAccountCancelled`), el lag de un consumidor caído, el reparto de particiones al escalar billing, el replay del historial con un consumidor nuevo (loyalty) y las DLQ con sus headers.
+- **Qué no se puede mostrar:** alta disponibilidad, autenticación, el push entre varias instancias de `activation-api`, ni el reproceso automático de la DLQ.
+- **Limitaciones conocidas:** sin outbox (la idempotencia evita duplicados, no pérdidas); email at-least-once; reproceso de DLQ manual; una sola instancia de `activation-api` (sin adapter de Socket.IO); `event_log` y `points_awards` sin TTL; el orden entre topics es por relojes, no por Kafka; la UI solo lista las activaciones creadas en ese navegador; Mongo es un replica set de un nodo.
+- **Candidatos de Fase 4 (opcional, no planificada aquí):** outbox transaccional (elimina la ventana commit→publish), Schema Registry (contratos versionados) y OpenTelemetry (trazas distribuidas). También quedan sobre la mesa: adapter de Socket.IO para varias instancias, política de retención de `event_log`/`points_awards` y reproceso automático de la DLQ.
 
 ## Definición de Terminado de la fase
 
-- [ ] Cada consumidor tiene `processed_events`; reenviar un evento procesado no duplica cuentas, órdenes, historial ni emails.
-- [ ] Un fallo técnico se reintenta 3 veces (1s/2s/4s), termina en `<topic>.dlq` con el error en headers y no bloquea la partición.
-- [ ] `crm-analytics` guarda cada evento una sola vez y puede reprocesar el historial desde el inicio.
-- [ ] `loyalty` arranca con perfil propio, lee desde el inicio y no afecta a los demás consumidores.
-- [ ] Los escenarios 3, 4 y 5 se ejecutan y se observan en Kafka UI/Mongo.
-- [ ] La traza de una activación se reconstruye por `correlationId`.
-- [ ] `docker compose up -d --build` levanta todo (loyalty solo con perfil) y `pnpm smoke`/`pnpm ws:probe` están verdes.
-- [ ] `pnpm phase3:probe` está verde y cubre duplicados + DLQ.
-- [ ] `README.md` y `AGENTS.md` reflejan la Fase 3; este plan queda cerrado.
+- [x] Cada consumidor que hace efectos de negocio tiene `processed_events`; reenviar un evento procesado no duplica cuentas, órdenes, historial ni emails. (CRM y loyalty no lo necesitan: su barrera es un índice único.)
+- [x] Un fallo técnico se reintenta 3 veces (1s/2s/4s), termina en `<topic>.dlq` con el error en headers y no bloquea la partición.
+- [x] `crm-analytics` guarda cada evento una sola vez y puede reprocesar el historial desde el inicio.
+- [x] `loyalty` arranca con perfil propio, lee desde el inicio y no afecta a los demás consumidores.
+- [x] Los escenarios 3, 4 y 5 se ejecutan y se observan en Kafka UI/Mongo.
+- [x] La traza de una activación se reconstruye por `correlationId`.
+- [x] `docker compose up -d --build` levanta todo (loyalty solo con perfil) y `pnpm smoke`/`pnpm ws:probe` están verdes.
+- [x] `pnpm phase3:probe` está verde y cubre duplicados + DLQ (en stack limpio y en stack usado).
+- [x] `README.md` y `AGENTS.md` reflejan la Fase 3; este plan queda cerrado.
 - [ ] El owner puede explicar el flujo sin leer el código. *(Tarea humana.)*
 
 ## Riesgos y límites conocidos
@@ -674,24 +726,26 @@ Cada incremento se trabaja en una sesión distinta:
 - **Mensaje inválido:** un JSON malformado puede fallar antes del handler; la prueba de DLQ debe usar un fallo técnico reproducible.
 - **Sin UI para CRM/loyalty/DLQ:** la observación es Mongo, logs y Kafka UI.
 - **Una sola instancia de activation-api:** el WebSocket sigue sin adapter; el escalado del escenario 4 es solo de billing.
-- **Sin tests de integración automatizados:** el helper de idempotencia y el reintento/DLQ tienen tests unitarios, pero la atomicidad real de Mongo, los offsets y los topics se verifican con `smoke`, `ws:probe`, `idempotency:probe` y `dlq:probe`.
+- **Sin tests de integración automatizados:** el helper de idempotencia y el reintento/DLQ tienen tests unitarios, pero la atomicidad real de Mongo, los offsets y los topics se verifican con `smoke`, `ws:probe`, `idempotency:probe`, `dlq:probe`, `crm:probe` y `phase3:probe`.
+- **La DLQ se acumula entre corridas:** cada replay reprocesa los poisons y agrega otra copia (mismo `eventId`). Los probes cuentan por `eventId`/origen, no por cantidad total.
 - **Publicación sin outbox:** la idempotencia evita duplicados, no pérdidas por crash entre commit y publish.
 
 ## Handoff
 
-- **Estado del repo:** Fase 1 + Fase 2 completas y verificadas; Fase 3 con los **incrementos 1, 2, 3, 4 y 5 completos** (idempotencia en billing, provisioning y `activation-api`; reintentos con backoff y DLQ en los cuatro consumidores; `crm-analytics-service` con el log de eventos; `loyalty-service` con perfil de Compose propio y los escenarios 3–5 documentados). Incremento 6 solo en plan.
-- **Línea base:** `docker compose up -d --build`, `pnpm smoke`, `pnpm ws:probe`, `pnpm idempotency:probe`, `pnpm dlq:probe` y `pnpm crm:probe` verdes; UI en <http://localhost:5173>, Kafka UI en <http://localhost:8080>, Mailpit en <http://localhost:8025>.
+- **Estado del repo:** **Fases 1, 2 y 3 completas y verificadas** (2026-12-02). Los seis comandos de aceptación verdes: `pnpm smoke`, `pnpm ws:probe`, `pnpm idempotency:probe`, `pnpm dlq:probe`, `pnpm crm:probe` y `pnpm phase3:probe`; UI en <http://localhost:5173>, Kafka UI en <http://localhost:8080>, Mailpit en <http://localhost:8025>.
+- **Línea base:** `docker compose up -d --build` (90 s) levanta todo y los seis probes pasan en ~8 min en total.
 - **Nuevo en el incremento 1:** `libs/kafka-toolkit` (`processed_events`, `runOnce` transaccional, `hasProcessed`, `KafkaToolkitModule`), wiring en billing y provisioning, `pnpm idempotency:probe`, 5 tests unitarios en la librería, `@poc/kafka-toolkit` en el `Dockerfile` y en los manifiestos de los workspaces.
 - **Nuevo en el incremento 2:** `activation-api` usa el mismo toolkit: `activation_api.processed_events`, `runOnce` envolviendo el efecto de la saga (`activations` con `{ session }`) y publicación de snapshots + resultado después del commit. `pnpm idempotency:probe` pasa a 8 escenarios (4 de billing/provisioning + 4 del agregador: resultados felices, fallo, `BillingAccountCancelled` y resultado tardío) y verifica también los índices en `activation_api`.
 - **Nuevo en el incremento 3:** `retry.ts` y `dlq.ts` puros + `DlqPublisherService` + `KafkaConsumerGuard` en `@poc/kafka-toolkit` (17 tests); los cuatro consumidores envuelven su handler con el guard; la notificación retoma `PENDING`/`FAILED` y relanza el fallo de envío; `pnpm dlq:probe` con 4 escenarios. La DLQ conserva key/value/headers y agrega `x-dlq-*`; un mensaje en la DLQ no queda en `processed_events`.
 - **Nuevo en el incremento 4:** `apps/crm-analytics-service` (sin HTTP, sin productores) consume los 4 topics de negocio con el grupo `crm-analytics-svc` y `fromBeginning: true`, y escribe una fila por evento en `crm_analytics.event_log`. Su idempotencia es **solo** el índice único `eventId_unique` (sin `processed_events`): el duplicado se descarta con `isDuplicateKey`. Traza por `correlationId` ordenada por `occurredAt`/`receivedAt`. `pnpm crm:probe` con 6 escenarios (índices, feliz, fallido, traza, replay sin duplicar ni publicar, fallo técnico a DLQ y grupo en Kafka).
 - **Nuevo en el incremento 5:** `apps/loyalty-service` (sin HTTP, sin productores) consume `activation.events` con el grupo `loyalty-svc` y `fromBeginning: true`, y otorga 100 puntos por cada `ActivationCompleted` en `loyalty.points_awards`. Su idempotencia es **solo** el índice único `activationId_unique` (sin `processed_events`): una activación, un premio, aunque el mensaje se reentregue o se reprocese el historial. Vive en el **perfil de Compose `loyalty`**: el `up` normal no lo levanta. El README suma la sección "Escenarios 3–5 (guion de la demo)" con los comandos, qué observar y cómo limpiar/resetear; los tres escenarios se ejecutaron y observaron (lag 3 → 0 con 3 emails; 2 consumidores de billing con las 6 particiones repartidas y 3 activaciones `ACTIVE` sin cuentas duplicadas; replay del historial con 87 premios para 87 activaciones).
-- **Limitaciones que siguen:** un crash entre commit y publish pierde el resultado (outbox, Fase 4); si la publicación a la DLQ falla, el consumidor se detiene sin confirmar el offset hasta reiniciar; el reproceso desde la DLQ es manual; `event_log` no tiene TTL; CRM no registra las DLQ y el orden entre topics es por relojes, no por Kafka; `points_awards` no tiene TTL y el total por cliente es una agregación, no un contador materializado; el replay de loyalty depende de un grupo/base sin estado previo; no hay HTTP ni UI para CRM ni para loyalty; **`pnpm crm:probe` ya no entra en su timeout por defecto de 120 s** (el historial acumuló 29 mensajes envenenados que cada replay reintenta con ~7 s de backoff: hay que correrlo con `CRM_PROBE_TIMEOUT_MS=420000` hasta que el cierre de fase lo resuelva).
-- **Cómo probar el duplicado:** `pnpm idempotency:probe` reenvía el mismo sobre con el mismo `eventId` y compara topics, Mongo y offsets. Manual: `docker compose exec mongo mongosh` sobre `billing.processed_events`, `provisioning.processed_events` y `activation_api.processed_events`, y `docker compose logs activation-api | Select-String descartado`.
-- **Cómo probar la DLQ:** `pnpm dlq:probe` inyecta fallos técnicos reproducibles y verifica reintentos, `<topic>.dlq`, headers, offsets y reproceso. Manual: `docker compose logs -f billing-service provisioning-service activation-api notification-service | Select-String "KafkaConsumerGuard"` y Kafka UI.
+- **Nuevo en el incremento 6 (cierre):** `scripts/lib/probe-kit.mjs` (libreta compartida de helpers de probes) y `scripts/phase3-probe.mjs` + script raíz `phase3:probe`: 3 escenarios dirigidos (reentrega sin duplicados, fallo técnico a la DLQ sin bloquear la partición, fallo de negocio sin DLQ), verdes en ~1 min tanto en stack limpio como usado. El `crm-probe` sube su timeout por defecto a 600 s y muestra el censo de poisons. README y `AGENTS.md` reescritos al estado final de Fase 3.
+- **Limitaciones que siguen:** un crash entre commit y publish pierde el resultado (outbox, Fase 4); si la publicación a la DLQ falla, el consumidor se detiene sin confirmar el offset hasta reiniciar; el reproceso desde la DLQ es manual; `event_log` no tiene TTL; CRM no registra las DLQ y el orden entre topics es por relojes, no por Kafka; `points_awards` no tiene TTL y el total por cliente es una agregación, no un contador materializado; el replay de loyalty depende de un grupo/base sin estado previo; no hay HTTP ni UI para CRM ni para loyalty; **una sola instancia de `activation-api`** (el WebSocket no tiene adapter de Socket.IO).
+- **Cómo probar el duplicado:** `pnpm phase3:probe` (resumen de Fase 3) o `pnpm idempotency:probe` (detalle por consumidor). Manual: `docker compose exec mongo mongosh` sobre `billing.processed_events`, `provisioning.processed_events` y `activation_api.processed_events`, y `docker compose logs activation-api | Select-String descartado`.
+- **Cómo probar la DLQ:** `pnpm dlq:probe` inyecta fallos técnicos reproducibles y verifica reintentos, `<topic>.dlq`, headers, offsets y reproceso. Manual: `docker compose logs -f billing-service provisioning-service activation-api notification-service | Select-String "KafkaConsumerGuard"` y Kafka UI. **Contar la DLQ por `eventId`/origen, nunca por cantidad total**: cada replay reprocesa el poison y agrega otra copia (mismo `eventId`, distinto `x-dlq-failed-at`).
 - **Cómo probar CRM:** `pnpm crm:probe` (desde la raíz: detiene y vuelve a levantar el container). Manual: `docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('crm_analytics').event_log.find({correlationId:'<id>'}).sort({occurredAt:1,receivedAt:1}).pretty()"` y `docker compose logs crm-analytics-service | Select-String "Evento duplicado descartado"`.
 - **Cómo probar loyalty y los escenarios 3–5:** el README, sección "Escenarios 3–5 (guion de la demo)". Manual: `docker compose --profile loyalty up -d loyalty-service`, `docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('loyalty').points_awards.find().sort({awardedAt:1}).pretty()"` y `docker compose logs loyalty-service | Select-String "Puntos otorgados"`.
-- **Próximo paso:** incremento 6 — cierre de Fase 3: `pnpm phase3:probe` (duplicados + DLQ repetibles), README y `AGENTS.md` con el estado final (arquitectura con CRM y loyalty, límites, roadmap) y el plan con estado "completa".
+- **Próximo paso:** Fase 4 **opcional** (outbox transaccional, Schema Registry, OpenTelemetry). No está planificada: hay que abrir un plan nuevo si se decide arrancar.
 - **Mantenimiento del plan:** cada sesión actualiza la sección de su incremento con lo implementado, las decisiones tomadas y el DoD verificado; luego actualiza este handoff y `AGENTS.md`.
 
 ## Referencias
