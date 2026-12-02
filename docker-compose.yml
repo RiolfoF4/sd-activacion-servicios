@@ -13,9 +13,12 @@
 #   provisioning-service → consume ActivationRequested y aprovisiona la línea
 #   notification-service → consume activation.events y manda el email
 #   crm-analytics-service→ consume los 4 topics de negocio y guarda event_log
+#   loyalty-service       → solo con el perfil "loyalty": consume activation.events
+#                           desde el inicio y otorga puntos (escenario 5)
 #   demo-ui              → build de Vite servido por nginx (puerto 5173)
 #
 # Uso: docker compose up -d --build
+#       docker compose --profile loyalty up -d loyalty-service   (perfil opcional)
 # =============================================================================
 
 name: activation-poc
@@ -316,7 +319,46 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # 9. DEMO UI (build de Vite servido por nginx)
+  # 9. LOYALTY (consumidor de demo: puntos por activación completada)
+  # ---------------------------------------------------------------------------
+  # NO arranca con el `docker compose up` normal: vive en el perfil "loyalty".
+  # Motivo: es un consumidor de DEMO (escenario 5 de la spec). Levanta con:
+  #     docker compose --profile loyalty up -d loyalty-service
+  #
+  # Consume `activation.events` con su propio grupo (`loyalty-svc`) y
+  # `fromBeginning: true`: al levantarlo por primera vez lee TODO el historial
+  # retenido del topic y otorga puntos por cada ActivationCompleted. Los demás
+  # servicios no se enteran (cada grupo recibe su propia copia del mensaje).
+  #
+  # No publica nada, NO expone HTTP y escribe solo en su propia base
+  # (`loyalty`).
+  loyalty-service:
+    profiles:
+      - loyalty
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP: loyalty-service
+    environment:
+      KAFKA_BROKERS: kafka:19092
+      KAFKA_CLIENT_ID: loyalty-svc
+      KAFKA_GROUP_ID: loyalty-svc
+      MONGO_URI: "mongodb://mongo:27017/loyalty?replicaSet=rs0&directConnection=true"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      mongo:
+        condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
+    init: true
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # 10. DEMO UI (build de Vite servido por nginx)
   # ---------------------------------------------------------------------------
   # Origen para el navegador: http://localhost:5173 (el mismo puerto que usa
   # Vite en desarrollo y el que permite el CORS de activation-api).
