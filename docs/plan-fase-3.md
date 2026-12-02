@@ -1,9 +1,9 @@
 # Plan de Fase 3 — Robusta
 
-**Estado:** incrementos 1, 2 y 3 completos — incrementos 4–6 en plan
+**Estado:** incrementos 1, 2, 3 y 4 completos — incrementos 5–6 en plan
 **Fase:** 3
 **Línea base:** Fase 2 completa y verificada (2026-12-01); `pnpm smoke` y `pnpm ws:probe` verdes.
-**Próximo incremento:** 4 — `crm-analytics`.
+**Próximo incremento:** 5 — `loyalty-service` y los escenarios 3–5.
 **Fuente de verdad:** este archivo. Cada sesión actualiza su sección, el handoff y `AGENTS.md`.
 
 ## Alcance
@@ -368,6 +368,8 @@ Cada incremento se trabaja en una sesión distinta:
 
 ### 4. crm-analytics
 
+**Estado:** completado (2026-12-02).
+
 **Objetivo:** sumar un consumidor nuevo que registre todos los eventos sin tocar a los demás y que pueda reprocesar el historial desde el inicio. Es la demostración de RF-10 y de la trazabilidad por `correlationId`.
 
 **Contexto mínimo:**
@@ -407,14 +409,51 @@ Cada incremento se trabaja en una sesión distinta:
 - ¿Cómo se hace el replay: grupo nuevo o reset de offsets?
 - ¿Qué se loguea por evento para que la demo sea legible?
 
+**Decisiones tomadas (2026-12-02):**
+
+| Pregunta | Elección | Por qué |
+|---|---|---|
+| Base, colección y grupo | Base `crm_analytics`, colección `event_log`, grupo y client id `crm-analytics-svc`. | Sigue la convención de los demás consumidores (`billing-svc`, `provisioning-svc`, `notification-svc`): una base por servicio y un grupo propio. |
+| Idempotencia | **Solo** el índice único `eventId_unique` de `event_log`. Sin `processed_events`. | CRM hace una única escritura por evento: el insert de un documento ya es atómico y el índice único es la barrera. Un `processed_events` sería una segunda barrera para el mismo efecto (y una transacción que no aporta nada). El duplicado se detecta con `isDuplicateKey` de `@poc/kafka-toolkit` y se descarta. |
+| Orden de la traza | `occurredAt` (reloj del productor) y, a empate, `receivedAt` (reloj del consumidor). Índice `correlationId_trace` que cubre ese orden. | Kafka solo garantiza orden **dentro** de una partición. Entre topics no hay orden, así que la traza se ordena con los relojes y no con la llegada. `occurredAt` es el reloj de negocio; `receivedAt` desempata. |
+| ¿Se registran las DLQ? | **No.** CRM no se suscribe a ningún `<topic>.dlq`. | La DLQ es para inspección y reproceso manual. Un evento que va a la DLQ no está en `event_log` (la escritura falló) y se puede reprocesar re-publicando el `value` al topic de origen: el índice único evita el duplicado si ya se había registrado. |
+| Mecánica de replay | Las dos: grupo nuevo (con `fromBeginning: true`) o **reset de offsets** del grupo a `earliest`. El reset exige que el grupo no tenga miembros activos, así que hay que detener el servicio antes. | Con grupo nuevo se lee todo el historial retenido (7 días) sin tocar el estado; con el reset se reprocesa el mismo grupo. En los dos casos el índice único garantiza que no se duplique nada. `pnpm crm:probe` usa el reset. |
+| Qué se loguea por evento | `Evento registrado: <tipo> (activación=..., eventId=..., source=..., topic=..., partition=..., offset=...)` en INFO y `Evento duplicado descartado: <tipo> (...)` en WARN. | Una línea por evento con su ubicación exacta en Kafka: la demo es legible y el `eventId`/`correlationId` permiten seguir el rastro en Mongo. |
+
+**Implementado:**
+
+- `apps/crm-analytics-service`: app NestJS sin HTTP (`main.ts` solo arranca el microservicio Kafka, sin `listen()`), con `ConfigModule` + `MongooseModule`.
+- `src/analytics/event-log.schema.ts`: esquema `event_log` (`eventId`, `eventType`, `version`, `correlationId`, `customerId`, `source`, `occurredAt`, `receivedAt`, `topic`, `partition`, `offset`, `payload`) con los índices `eventId_unique` (único), `correlationId_lookup` y `correlationId_trace`. `model.init()` en `onModuleInit` garantiza que el índice existe antes de consumir.
+- `src/analytics/analytics.service.ts`: `record()` inserta el evento y, si el insert choca con `eventId_unique`, lo descarta con `isDuplicateKey` (WARN `Evento duplicado descartado`). Cualquier otro error se propaga para que el guard reintente.
+- `src/analytics/analytics.consumer.ts`: cuatro `@EventPattern` (`activation.requested`, `billing.events`, `provisioning.events`, `activation.events`) con un camino común que arma `{ topic, partition, offset }` y envuelve el registro con `KafkaConsumerGuard.run(...)`.
+- `src/analytics/analytics.module.ts`: importa `KafkaToolkitModule` (guard + DLQ) y `MongooseModule.forFeature`.
+- Infra: `Dockerfile` copia el manifiesto nuevo y acepta `APP=crm-analytics-service`; `docker-compose.yml` suma el servicio (base `crm_analytics`, grupo `crm-analytics-svc`, `depends_on` de kafka/mongo); `pnpm-lock.yaml` con el importer nuevo.
+- `scripts/crm-probe.mjs` + script raíz `crm:probe`: 6 escenarios repetibles (índices, camino feliz, camino fallido, traza por `correlationId`, replay sin duplicar y sin publicar, fallo técnico a DLQ y grupo en Kafka).
+
+**Verificación (2026-12-02):**
+
+- `pnpm --filter @poc/crm-analytics-service build` y `lint` → sin errores (oxlint `--type-aware`).
+- `docker compose up -d --build` → `crm-analytics-service` `running`; el grupo `crm-analytics-svc` aparece en Kafka UI con sus 12 particiones (4 topics × 3) y lag 0.
+- Índices reales en `crm_analytics.event_log`: `eventId_unique` (unique), `correlationId_lookup`, `correlationId_trace`.
+- `pnpm crm:probe` → **verde, 6 escenarios**:
+  - **Camino feliz** (`act-019ba9`): `ActivationRequested > BillingAccountCreated > ProvisioningCompleted > ActivationCompleted`, cada uno **exactamente una vez** y con el mismo `correlationId`.
+  - **Camino fallido** (`act-b8977c`): `ActivationRequested > BillingAccountCreated > ProvisioningFailed > ActivationFailed > BillingAccountCancelled`, 5 eventos, cada uno una vez.
+  - **Traza por `correlationId`:** la consulta ordenada por `occurredAt`/`receivedAt` reconstruye la historia de la saga (`occurredAt`: `04:02:54.869Z` → `04:02:56.141Z`).
+  - **Replay:** con los offsets reseteados a `earliest` y el servicio vuelto a levantar, `event_log` quedó en **392 documentos antes y 392 después**, con **184 duplicados descartados** en el log; ningún `eventId` aparece dos veces en la colección.
+  - **No publica:** los log-end-offsets de los 4 topics de negocio no se movieron durante el replay.
+  - **Fallo técnico → DLQ:** un `BillingAccountCreated` con `occurredAt: { poison: true }` (CastError de Mongoose) terminó en `billing.events.dlq` en 19 590 ms con `x-dlq-consumer-group = crm-analytics-svc`, `x-dlq-attempts = 4` y el `reason` real; **no** quedó en `event_log` y un evento válido posterior en la misma partición se registró normal.
+  - **Grupo en Kafka:** `crm-analytics-svc` suscrito exactamente a los 4 topics de negocio (ninguna DLQ), 12 particiones, lag 0.
+- Regresión: `pnpm smoke`, `pnpm ws:probe`, `pnpm idempotency:probe` y `pnpm dlq:probe` siguen verdes con el servicio nuevo en el stack (el `dlq:probe` mantiene sus 4 escenarios: DLQ de billing/provisioning en 13 631 ms, del agregador con `x-dlq-error-name = CastError`, notification con Mailpit caído y **0** entradas de DLQ en los fallos de negocio).
+- Estado final de la colección después de todas las corridas: `event_log` con **443 documentos y 443 `eventId` distintos** (0 duplicados).
+
 **Verificación / DoD:**
 
-- Una activación feliz y una fallida dejan en `event_log` todos sus eventos, exactamente una vez, con el mismo `correlationId`.
-- Una consulta por `correlationId` reconstruye la traza completa (con el orden documentado).
-- Repetir el consumo (reset de offsets o grupo nuevo) no duplica entradas.
-- `crm-analytics` no publica: el flujo, `pnpm smoke` y `pnpm ws:probe` no cambian.
-- `docker compose up -d --build` lo levanta con el resto; Kafka UI muestra su grupo.
-- Build y lint de la app nueva pasan.
+- [x] Una activación feliz y una fallida dejan en `event_log` todos sus eventos, exactamente una vez, con el mismo `correlationId`.
+- [x] Una consulta por `correlationId` reconstruye la traza completa (con el orden documentado).
+- [x] Repetir el consumo (reset de offsets o grupo nuevo) no duplica entradas.
+- [x] `crm-analytics` no publica: el flujo, `pnpm smoke` y `pnpm ws:probe` no cambian.
+- [x] `docker compose up -d --build` lo levanta con el resto; Kafka UI muestra su grupo.
+- [x] Build y lint de la app nueva pasan.
 
 **Conceptos para aprender:**
 
@@ -425,9 +464,11 @@ Cada incremento se trabaja en una sesión distinta:
 
 **Handoff para el incremento 5:**
 
-- Base, colección y grupo de CRM.
-- Cómo se consulta una traza y cómo se hace el replay.
-- Limitaciones de orden y de consumo de DLQ.
+- Base `crm_analytics`, colección `event_log`, grupo `crm-analytics-svc`.
+- El índice único `eventId_unique` es la idempotencia; no hay `processed_events` ni transacciones.
+- Traza: `db.getSiblingDB('crm_analytics').event_log.find({correlationId}).sort({occurredAt:1,receivedAt:1})`.
+- Replay: grupo nuevo o reset de offsets a `earliest` con el servicio detenido (`pnpm crm:probe` lo automatiza); en ambos casos no duplica.
+- Limitaciones: no registra las DLQ, `event_log` no tiene TTL y el orden entre topics es por relojes, no por Kafka.
 
 ### 5. loyalty-service y escenarios 3–5
 
@@ -583,15 +624,17 @@ Cada incremento se trabaja en una sesión distinta:
 
 ## Handoff
 
-- **Estado del repo:** Fase 1 + Fase 2 completas y verificadas; Fase 3 con los **incrementos 1, 2 y 3 completos** (idempotencia en billing, provisioning y `activation-api`; reintentos con backoff y DLQ en los cuatro consumidores). Incrementos 4–6 solo en plan.
-- **Línea base:** `docker compose up -d --build`, `pnpm smoke`, `pnpm ws:probe`, `pnpm idempotency:probe` y `pnpm dlq:probe` verdes; UI en <http://localhost:5173>, Kafka UI en <http://localhost:8080>, Mailpit en <http://localhost:8025>.
+- **Estado del repo:** Fase 1 + Fase 2 completas y verificadas; Fase 3 con los **incrementos 1, 2, 3 y 4 completos** (idempotencia en billing, provisioning y `activation-api`; reintentos con backoff y DLQ en los cuatro consumidores; `crm-analytics-service` con el log de eventos). Incrementos 5–6 solo en plan.
+- **Línea base:** `docker compose up -d --build`, `pnpm smoke`, `pnpm ws:probe`, `pnpm idempotency:probe`, `pnpm dlq:probe` y `pnpm crm:probe` verdes; UI en <http://localhost:5173>, Kafka UI en <http://localhost:8080>, Mailpit en <http://localhost:8025>.
 - **Nuevo en el incremento 1:** `libs/kafka-toolkit` (`processed_events`, `runOnce` transaccional, `hasProcessed`, `KafkaToolkitModule`), wiring en billing y provisioning, `pnpm idempotency:probe`, 5 tests unitarios en la librería, `@poc/kafka-toolkit` en el `Dockerfile` y en los manifiestos de los workspaces.
 - **Nuevo en el incremento 2:** `activation-api` usa el mismo toolkit: `activation_api.processed_events`, `runOnce` envolviendo el efecto de la saga (`activations` con `{ session }`) y publicación de snapshots + resultado después del commit. `pnpm idempotency:probe` pasa a 8 escenarios (4 de billing/provisioning + 4 del agregador: resultados felices, fallo, `BillingAccountCancelled` y resultado tardío) y verifica también los índices en `activation_api`.
 - **Nuevo en el incremento 3:** `retry.ts` y `dlq.ts` puros + `DlqPublisherService` + `KafkaConsumerGuard` en `@poc/kafka-toolkit` (17 tests); los cuatro consumidores envuelven su handler con el guard; la notificación retoma `PENDING`/`FAILED` y relanza el fallo de envío; `pnpm dlq:probe` con 4 escenarios. La DLQ conserva key/value/headers y agrega `x-dlq-*`; un mensaje en la DLQ no queda en `processed_events`.
-- **Limitaciones que siguen:** no existe `crm-analytics`, `loyalty` ni los escenarios 3–5; un crash entre commit y publish pierde el resultado (outbox, Fase 4); si la publicación a la DLQ falla, el consumidor se detiene sin confirmar el offset hasta reiniciar; el reproceso desde la DLQ es manual.
+- **Nuevo en el incremento 4:** `apps/crm-analytics-service` (sin HTTP, sin productores) consume los 4 topics de negocio con el grupo `crm-analytics-svc` y `fromBeginning: true`, y escribe una fila por evento en `crm_analytics.event_log`. Su idempotencia es **solo** el índice único `eventId_unique` (sin `processed_events`): el duplicado se descarta con `isDuplicateKey`. Traza por `correlationId` ordenada por `occurredAt`/`receivedAt`. `pnpm crm:probe` con 6 escenarios (índices, feliz, fallido, traza, replay sin duplicar ni publicar, fallo técnico a DLQ y grupo en Kafka).
+- **Limitaciones que siguen:** no existe `loyalty` ni los escenarios 3–5; un crash entre commit y publish pierde el resultado (outbox, Fase 4); si la publicación a la DLQ falla, el consumidor se detiene sin confirmar el offset hasta reiniciar; el reproceso desde la DLQ es manual; `event_log` no tiene TTL; CRM no registra las DLQ y el orden entre topics es por relojes, no por Kafka.
 - **Cómo probar el duplicado:** `pnpm idempotency:probe` reenvía el mismo sobre con el mismo `eventId` y compara topics, Mongo y offsets. Manual: `docker compose exec mongo mongosh` sobre `billing.processed_events`, `provisioning.processed_events` y `activation_api.processed_events`, y `docker compose logs activation-api | Select-String descartado`.
 - **Cómo probar la DLQ:** `pnpm dlq:probe` inyecta fallos técnicos reproducibles y verifica reintentos, `<topic>.dlq`, headers, offsets y reproceso. Manual: `docker compose logs -f billing-service provisioning-service activation-api notification-service | Select-String "KafkaConsumerGuard"` y Kafka UI.
-- **Próximo paso:** incremento 4 — `crm-analytics`, un consumidor nuevo que use `KafkaConsumerGuard` desde el principio y guarde cada evento una sola vez en `event_log`.
+- **Cómo probar CRM:** `pnpm crm:probe` (desde la raíz: detiene y vuelve a levantar el container). Manual: `docker compose exec mongo mongosh --quiet --eval "db.getSiblingDB('crm_analytics').event_log.find({correlationId:'<id>'}).sort({occurredAt:1,receivedAt:1}).pretty()"` y `docker compose logs crm-analytics-service | Select-String "Evento duplicado descartado"`.
+- **Próximo paso:** incremento 5 — `loyalty-service` con perfil de Compose propio, que lee `activation.events` desde el inicio y otorga puntos por cada `ActivationCompleted`.
 - **Mantenimiento del plan:** cada sesión actualiza la sección de su incremento con lo implementado, las decisiones tomadas y el DoD verificado; luego actualiza este handoff y `AGENTS.md`.
 
 ## Referencias
