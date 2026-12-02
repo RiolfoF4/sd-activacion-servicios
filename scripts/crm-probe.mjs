@@ -53,9 +53,17 @@ const KAFKA_BROKERS = (process.env.KAFKA_BROKERS ?? 'localhost:9092').split(',')
 const CRM_MONGO_URI =
   process.env.CRM_MONGO_URI ??
   'mongodb://localhost:27017/crm_analytics?replicaSet=rs0&directConnection=true';
-const TIMEOUT_MS = Number(process.env.CRM_PROBE_TIMEOUT_MS ?? 120_000);
+// El replay reprocesa TODO el historial. En un stack con historia hay mensajes
+// envenenados (los que los otros probes dejan a propósito): cada uno lo
+// reintenta el guard 3 veces (1s/2s/4s ≈ 7 s) antes de mandarlo a la DLQ, así
+// que el replay tarda ~7 s por poison. El timeout por defecto tiene que
+// bancar esa historia, no el stack limpio.
+const TIMEOUT_MS = Number(process.env.CRM_PROBE_TIMEOUT_MS ?? 600_000);
 const POLL_MS = 300;
 const PLAN_ID = 'CRM-PROBE';
+
+// Cuánto cuesta, para el operador, cada poison que hay que reprocesar.
+const MS_PER_POISON = 7_000;
 
 const TOPICS = {
   requested: 'activation.requested',
@@ -468,6 +476,95 @@ async function publish(topic, key, envelope) {
 }
 
 // -----------------------------------------------------------------------------
+// Diagnóstico: los mensajes que CRM no puede procesar
+// -----------------------------------------------------------------------------
+//
+// El guard reintenta 3 veces (1s/2s/4s ≈ 7 s) antes de mandar un mensaje a
+// la DLQ. En un replay desde `earliest` se reprocesa TODO el historial, así que
+// cada mensaje envenenado que quedó en los topics vuelve a pagar esos ~7 s.
+// Con 29 poisons acumulados el replay tarda 3–5 min: el probe tiene que poder
+// explicar eso en vez de fallar por timeout sin contexto.
+//
+// Ojo: los poisons que NO rompen a CRM (por ejemplo el `planId: {poison:true}`
+// de billing y provisioning) no suman tiempo: CRM los registra sin reintentar.
+
+const CRM_CAST_CHECKS = [
+  ['eventId', (value) => typeof value === 'string'],
+  ['eventType', (value) => typeof value === 'string'],
+  ['version', (value) => typeof value === 'number'],
+  ['correlationId', (value) => typeof value === 'string'],
+  ['customerId', (value) => typeof value === 'string'],
+  ['source', (value) => typeof value === 'string'],
+  [
+    'occurredAt',
+    (value) => typeof value === 'string' && !Number.isNaN(Date.parse(value)),
+  ],
+];
+
+// Motivo por el que CRM no podría insertar el mensaje, o undefined si el
+// sobre es válido para el log de eventos.
+function crmPoisonReason(parsed) {
+  if (!parsed || typeof parsed !== 'object') {
+    return 'el sobre no es un objeto JSON';
+  }
+
+  for (const [campo, esValido] of CRM_CAST_CHECKS) {
+    if (!esValido(parsed[campo])) {
+      return `${campo} no tiene el tipo que CRM puede castear`;
+    }
+  }
+
+  return undefined;
+}
+
+// Censo de mensajes envenenados por topic de negocio.
+async function countCrmPoison() {
+  const porTopic = {};
+  const ejemplos = [];
+  let total = 0;
+
+  for (const topic of BUSINESS_TOPICS) {
+    const matches = await scanTopic(
+      topic,
+      (c) => crmPoisonReason(c.parsed) !== undefined,
+    );
+
+    porTopic[topic] = matches.length;
+    total += matches.length;
+
+    for (const match of matches.slice(0, 2)) {
+      ejemplos.push({
+        topic,
+        particion: match.partition,
+        offset: match.offset,
+        motivo: crmPoisonReason(match.parsed),
+      });
+    }
+  }
+
+  return {
+    total,
+    porTopic,
+    ejemplos: ejemplos.slice(0, 6),
+    segundosMinimos: Math.round((total * MS_PER_POISON) / 1000),
+  };
+}
+
+// El censo, en una línea para el operador.
+function describePoisonCensus(census) {
+  const detalle = Object.entries(census.porTopic)
+    .filter(([, count]) => count > 0)
+    .map(([topic, count]) => `${topic}: ${count}`)
+    .join(', ');
+
+  return (
+    `${census.total} mensajes que CRM no puede procesar` +
+    (detalle ? ` (${detalle})` : '') +
+    `; en el replay cada uno se reintenta 3 veces (1s/2s/4s), así que suman al menos ~${census.segundosMinimos} s`
+  );
+}
+
+// -----------------------------------------------------------------------------
 // Mongo
 // -----------------------------------------------------------------------------
 
@@ -750,7 +847,7 @@ async function probeTraceByCorrelationId(happy) {
 // de descarte) antes de medir nada. Medir antes de que termine sería una
 // carrera: el log todavía no tendría los descartes y el conteo de documentos
 // todavía no se habría estabilizado.
-async function probeReplayDoesNotDuplicate() {
+async function probeReplayDoesNotDuplicate(poisonCensus) {
   const before = {
     total: await eventLog().countDocuments(),
     counts: await eventIdCounts(),
@@ -854,6 +951,7 @@ async function probeReplayDoesNotDuplicate() {
 
       return {
         estadoDelGrupo: await groupState(),
+        poisonsEnElHistorial: poisonCensus,
         particionesSinAlcanzar: BUSINESS_TOPICS.flatMap((topic) => {
           const end =
             before.offsets.find((o) => o.topic === topic)?.offsets ?? [];
@@ -1199,6 +1297,13 @@ async function main() {
   await crmClient.connect();
 
   try {
+    // Censo de poisons: es lo que explica un replay lento. Se calcula antes de
+    // empezar porque el replay es el que los tiene que reprocesar.
+    const poisonCensus = await countCrmPoison();
+    console.log(
+      `[crm-probe] historial con poisons: ${describePoisonCensus(poisonCensus)}`,
+    );
+
     console.log('[crm-probe] Escenario 0: índices de crm_analytics.event_log');
     await assertIndexes();
     console.log('[crm-probe] Escenario 0 OK');
@@ -1222,7 +1327,7 @@ async function main() {
     );
 
     console.log('[crm-probe] Escenario 4: replay sin duplicar y sin publicar');
-    const replay = await probeReplayDoesNotDuplicate();
+    const replay = await probeReplayDoesNotDuplicate(poisonCensus);
     console.log(
       `[crm-probe] Escenario 4 OK: ${replay.documentosAntes} documentos antes y ${replay.documentosDespues} después del replay (${replay.duplicadosDescartados} duplicados descartados)`,
     );
@@ -1244,7 +1349,7 @@ async function main() {
     );
     console.log(
       JSON.stringify(
-        { happy, failure, trace, replay, dlq, group },
+        { poisonCensus, happy, failure, trace, replay, dlq, group },
         null,
         2,
       ),
