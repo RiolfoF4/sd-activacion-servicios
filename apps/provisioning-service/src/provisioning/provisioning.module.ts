@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
+import { KafkaToolkitModule } from '@poc/kafka-toolkit';
 import { KafkaProducerModule } from '../kafka/kafka-producer.module';
 import {
   ProvisioningOrder,
@@ -13,6 +14,7 @@ import { ProvisioningService } from './provisioning.service';
     MongooseModule.forFeature([
       { name: ProvisioningOrder.name, schema: ProvisioningOrderSchema },
     ]),
+    KafkaToolkitModule,
     KafkaProducerModule,
   ],
   controllers: [ProvisioningConsumer],

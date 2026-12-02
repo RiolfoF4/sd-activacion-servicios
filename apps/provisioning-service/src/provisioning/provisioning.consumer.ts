@@ -10,6 +10,7 @@ import {
   type ActivationRequestedPayload,
   type Envelope,
 } from '@poc/contracts';
+import type { ProcessedEventMetadata } from '@poc/kafka-toolkit';
 import { ProvisioningService } from './provisioning.service';
 
 @Controller()
@@ -28,11 +29,26 @@ export class ProvisioningConsumer {
     const context = rawContext as KafkaContext;
     const message = context.getMessage();
     const key = message.key?.toString() ?? 'sin key';
+    const partition = context.getPartition();
+    const offset = message.offset;
 
     this.logger.log(
-      `${envelope.eventType} recibido (activación=${envelope.correlationId}, eventId=${envelope.eventId}, key=${key}, partition=${context.getPartition()}, offset=${message.offset})`,
+      `${envelope.eventType} recibido (activación=${envelope.correlationId}, eventId=${envelope.eventId}, key=${key}, partition=${partition}, offset=${offset})`,
     );
 
-    await this.provisioningService.handleActivationRequested(envelope);
+    const metadata: ProcessedEventMetadata = {
+      eventId: envelope.eventId,
+      eventType: envelope.eventType,
+      topic: TOPICS.activationRequested,
+      correlationId: envelope.correlationId,
+      customerId: envelope.customerId,
+      partition,
+      offset,
+    };
+
+    await this.provisioningService.handleActivationRequested(
+      envelope,
+      metadata,
+    );
   }
 }
